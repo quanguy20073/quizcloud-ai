@@ -175,10 +175,11 @@ def parse_vietnamese_mcq_bank(
     Options (A/B/C/D), and end-of-chapter/end-of-file Answer Key tables (ĐÁP ÁN CHƯƠNG X).
     """
     # Filter out TOC lines & standalone page numbers while keeping structure intact
+    # Lines coming from document_parser are already Unicode-NFC cleaned, so avoid redundant regex passes per line
     cleaned: List[StyledLine] = []
     in_toc = False
     for sl in styled_lines:
-        txt = clean_vietnamese_text(sl.text)
+        txt = sl.text.strip()
         if not txt:
             continue
         if PAGE_NUM_RE.match(txt):

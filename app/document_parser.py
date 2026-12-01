@@ -184,10 +184,13 @@ def _extract_pdf_with_pymupdf(data: bytes) -> Tuple[int, str, List[StyledLine], 
         pages_to_read = min(num_pages, MAX_PDF_PAGES)
         page_texts: List[str] = []
 
-        # Pass 1: Fast, ultra-low-memory text extraction across all pages
+        # Pass 1: Fast, ultra-low-memory text extraction across all pages.
+        # Regular text extraction is ~2-3x faster than sort=True; only use sort=True on Answer Key table pages!
         for page_idx in range(pages_to_read):
             page = doc.load_page(page_idx)
-            raw_page_text = page.get_text("text", sort=True) or ""
+            raw_page_text = page.get_text("text") or ""
+            if "ĐÁP ÁN" in raw_page_text.upper() or "DAP AN" in raw_page_text.upper():
+                raw_page_text = page.get_text("text", sort=True) or raw_page_text
             clean_page = clean_vietnamese_text(raw_page_text)
             if clean_page:
                 page_texts.append(clean_page)

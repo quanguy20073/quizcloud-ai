@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -62,6 +63,7 @@ app = FastAPI(
     description="Tạo bài tập trắc nghiệm AI từ tài liệu với bố cục kiến thức tùy chỉnh và lưu trữ đám mây.",
 )
 
+app.add_middleware(GZipMiddleware, minimum_size=500)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -69,6 +71,14 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def add_static_cache_headers(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "public, max-age=86400"
+    return response
 
 STATIC_DIR = BASE_DIR / "static"
 if STATIC_DIR.exists():
@@ -127,8 +137,11 @@ def _to_attempt_out(row: Dict[str, Any]) -> AttemptOut:
     )
 
 
-def _to_quiz_detail(row: Dict[str, Any], storage: StorageBackend) -> QuizDetail:
-    owner = storage.get_user_by_id(row["user_id"])
+def _to_quiz_detail(row: Dict[str, Any], storage: StorageBackend, owner_name: Optional[str] = None) -> QuizDetail:
+    resolved_owner = owner_name
+    if resolved_owner is None:
+        owner = storage.get_user_by_id(row["user_id"])
+        resolved_owner = owner["display_name"] if owner else None
     return QuizDetail(
         id=row["id"],
         user_id=row["user_id"],
@@ -141,7 +154,7 @@ def _to_quiz_detail(row: Dict[str, Any], storage: StorageBackend) -> QuizDetail:
         questions=row.get("questions", []),
         is_shared=bool(row.get("is_shared", False)),
         share_code=row.get("share_code"),
-        owner_name=owner["display_name"] if owner else None,
+        owner_name=resolved_owner,
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
@@ -647,12 +660,12 @@ def generate_batch_quizzes(
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Lỗi khi tạo bộ đề: {exc}")
 
-    created_quizzes: List[QuizDetail] = []
+    items_to_save: List[Dict[str, Any]] = []
     unique_total = 0
     for idx_s, qs in enumerate(question_sets, start=1):
         unique_total += len(qs)
         q_title = f"{body.title} — Đề số {idx_s:02d}" if num_sets > 1 else body.title
-        saved = storage.create_quiz(
+        items_to_save.append(
             {
                 "user_id": user["id"],
                 "folder_id": folder["id"],
@@ -673,7 +686,12 @@ def generate_batch_quizzes(
                 "share_code": None,
             }
         )
-        created_quizzes.append(_to_quiz_detail(saved, storage))
+
+    saved_rows = storage.create_quizzes_bulk(items_to_save)
+    created_quizzes = [
+        _to_quiz_detail(saved, storage, owner_name=user["display_name"])
+        for saved in saved_rows
+    ]
 
     return BatchGenerateResponse(
         folder_id=folder["id"],
@@ -765,6 +783,68 @@ def generate_quiz(
 # Quiz CRUD & Sharing across Networks
 # ==============================================================================
 
+@app.get("/api/workspace")
+async def get_workspace_bundle(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    """Single-roundtrip parallel fetch of folders + quiz summaries for fast Dashboard loads."""
+    storage = get_storage()
+    folders, quizzes, attempts = await asyncio.gather(
+        asyncio.to_thread(storage.list_folders, user["id"]),
+        asyncio.to_thread(storage.list_quizzes, user["id"], None),
+        asyncio.to_thread(storage.list_user_attempt_stats, user["id"]),
+    )
+    if not folders:
+        folders = [await asyncio.to_thread(storage.create_folder, user["id"], "Thư mục mặc định", "#7C3AED")]
+
+    folder_counts: Dict[str, int] = {}
+    for q in quizzes:
+        fid = q["folder_id"]
+        folder_counts[fid] = folder_counts.get(fid, 0) + 1
+
+    by_quiz: Dict[str, List[Dict[str, Any]]] = {}
+    for a in attempts:
+        by_quiz.setdefault(a["quiz_id"], []).append(a)
+
+    folder_outs = [
+        FolderOut(
+            id=f["id"],
+            user_id=f["user_id"],
+            name=f["name"],
+            color=f.get("color", "#7C3AED"),
+            quiz_count=folder_counts.get(f["id"], 0),
+            created_at=f["created_at"],
+            updated_at=f["updated_at"],
+        ).model_dump()
+        for f in folders
+    ]
+
+    quiz_outs = []
+    for q in quizzes:
+        q_attempts = by_quiz.get(q["id"], [])
+        submitted = [a for a in q_attempts if a["status"] == "submitted"]
+        active = any(a["status"] == "in_progress" for a in q_attempts)
+        best = max((float(a.get("score_percent", 0.0)) for a in submitted), default=None)
+        quiz_outs.append(
+            QuizSummary(
+                id=q["id"],
+                user_id=q["user_id"],
+                folder_id=q["folder_id"],
+                title=q["title"],
+                description=q.get("description", ""),
+                source_files=q.get("source_files", []),
+                duration_minutes=int(q["duration_minutes"]),
+                question_count=len(q.get("questions") or []),
+                is_shared=bool(q.get("is_shared", False)),
+                share_code=q.get("share_code"),
+                best_score_percent=best,
+                attempt_count=len(submitted),
+                has_active_attempt=active,
+                created_at=q["created_at"],
+                updated_at=q["updated_at"],
+            ).model_dump()
+        )
+    return {"folders": folder_outs, "quizzes": quiz_outs}
+
+
 @app.get("/api/quizzes", response_model=List[QuizSummary])
 def list_quizzes(
     folder_id: Optional[str] = None,
@@ -772,7 +852,7 @@ def list_quizzes(
 ) -> List[QuizSummary]:
     storage = get_storage()
     quizzes = storage.list_quizzes(user["id"], folder_id=folder_id)
-    attempts = storage.list_user_attempts(user["id"])
+    attempts = storage.list_user_attempt_stats(user["id"])
 
     by_quiz: Dict[str, List[Dict[str, Any]]] = {}
     for a in attempts:

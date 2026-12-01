@@ -13,6 +13,8 @@
   <link
     rel="stylesheet"
     href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css"
+    media="print"
+    onload="this.media='all'"
     crossorigin="anonymous"
   />
   <script
@@ -20,7 +22,7 @@
     src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"
     crossorigin="anonymous"
   ></script>
-  <link rel="stylesheet" href="/static/css/styles.css" />
+  <link rel="stylesheet" href="/static/css/styles.css?v=3" />
 </head>
 <body>
   <div id="app" class="app-root">
@@ -38,6 +40,6 @@
   <!-- Toast notifications -->
   <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
 
-  <script type="module" src="/static/js/app.js"></script>
+  <script type="module" src="/static/js/app.js?v=3"></script>
 </body>
 </html>

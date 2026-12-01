@@ -61,12 +61,14 @@ class StorageBackend:
     def get_quiz(self, quiz_id: str) -> Optional[Dict[str, Any]]: ...
     def get_quiz_by_share_code(self, share_code: str) -> Optional[Dict[str, Any]]: ...
     def create_quiz(self, data: Dict[str, Any]) -> Dict[str, Any]: ...
+    def create_quizzes_bulk(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]: ...
     def update_quiz(self, quiz_id: str, user_id: str, fields: Dict[str, Any]) -> Optional[Dict[str, Any]]: ...
     def delete_quiz(self, quiz_id: str, user_id: str) -> bool: ...
 
     # Attempts
     def list_attempts(self, quiz_id: str, user_id: str) -> List[Dict[str, Any]]: ...
     def list_user_attempts(self, user_id: str) -> List[Dict[str, Any]]: ...
+    def list_user_attempt_stats(self, user_id: str) -> List[Dict[str, Any]]: ...
     def get_attempt(self, attempt_id: str) -> Optional[Dict[str, Any]]: ...
     def get_active_attempt(self, quiz_id: str, user_id: str) -> Optional[Dict[str, Any]]: ...
     def create_attempt(self, data: Dict[str, Any]) -> Dict[str, Any]: ...
@@ -417,6 +419,58 @@ class SQLiteStorage(StorageBackend):
             )
         return record
 
+    def create_quizzes_bulk(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if not items:
+            return []
+        now = utc_now_iso()
+        records: List[Dict[str, Any]] = []
+        rows_to_insert = []
+        for data in items:
+            rec = {
+                "id": data.get("id") or str(uuid.uuid4()),
+                "user_id": data["user_id"],
+                "folder_id": data["folder_id"],
+                "title": data["title"],
+                "description": data.get("description", ""),
+                "source_files": data.get("source_files", []),
+                "duration_minutes": int(data.get("duration_minutes", 15)),
+                "blueprint": data.get("blueprint", {}),
+                "questions": data.get("questions", []),
+                "is_shared": bool(data.get("is_shared", False)),
+                "share_code": data.get("share_code"),
+                "created_at": now,
+                "updated_at": now,
+            }
+            records.append(rec)
+            rows_to_insert.append(
+                (
+                    rec["id"],
+                    rec["user_id"],
+                    rec["folder_id"],
+                    rec["title"],
+                    rec["description"],
+                    json.dumps(rec["source_files"], ensure_ascii=False),
+                    rec["duration_minutes"],
+                    json.dumps(rec["blueprint"], ensure_ascii=False),
+                    json.dumps(rec["questions"], ensure_ascii=False),
+                    1 if rec["is_shared"] else 0,
+                    rec["share_code"],
+                    rec["created_at"],
+                    rec["updated_at"],
+                )
+            )
+        with self._lock, self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO qc_quizzes
+                (id, user_id, folder_id, title, description, source_files, duration_minutes,
+                 blueprint, questions, is_shared, share_code, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows_to_insert,
+            )
+        return records
+
     def update_quiz(self, quiz_id: str, user_id: str, fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         allowed = {"title", "folder_id", "duration_minutes", "is_shared", "share_code", "description"}
         updates: Dict[str, Any] = {}
@@ -463,6 +517,14 @@ class SQLiteStorage(StorageBackend):
                 self._decode_row(r, json_fields=("question_order", "option_orders", "answers", "flagged"))
                 for r in rows
             ]
+
+    def list_user_attempt_stats(self, user_id: str) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, quiz_id, status, score_percent, updated_at FROM qc_attempts WHERE user_id = ? ORDER BY updated_at DESC",
+                (user_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def get_attempt(self, attempt_id: str) -> Optional[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
@@ -568,12 +630,22 @@ class SupabaseStorage(StorageBackend):
             self.headers["Authorization"] = f"Bearer {clean_key}"
         self._client = httpx.Client(timeout=30.0)
 
-    def _request(self, method: str, table: str, params: Optional[Dict[str, str]] = None, payload: Any = None) -> Any:
+    def _request(
+        self,
+        method: str,
+        table: str,
+        params: Optional[Dict[str, str]] = None,
+        payload: Any = None,
+        prefer_minimal: bool = False,
+    ) -> Any:
         url = f"{self.base_url}/{table}"
-        resp = self._client.request(method, url, headers=self.headers, params=params, json=payload)
+        headers = self.headers
+        if prefer_minimal:
+            headers = {**self.headers, "Prefer": "return=minimal"}
+        resp = self._client.request(method, url, headers=headers, params=params, json=payload)
         if resp.status_code >= 400:
             raise RuntimeError(f"Supabase error ({resp.status_code}) on {table}: {resp.text[:300]}")
-        if not resp.text:
+        if not resp.text or prefer_minimal:
             return []
         return resp.json()
 
@@ -674,8 +746,9 @@ class SupabaseStorage(StorageBackend):
             "suggested_duration_minutes": int(data.get("suggested_duration_minutes", 15)),
             "created_at": utc_now_iso(),
         }
-        rows = self._request("POST", "qc_blueprints", payload=payload)
-        return rows[0]
+        # Avoid echoing back 500KB+ question_bank over the ocean on insert
+        self._request("POST", "qc_blueprints", payload=payload, prefer_minimal=True)
+        return payload
 
     def get_blueprint(self, blueprint_id: str) -> Optional[Dict[str, Any]]:
         rows = self._request("GET", "qc_blueprints", {"id": f"eq.{blueprint_id}", "limit": "1"})
@@ -683,7 +756,12 @@ class SupabaseStorage(StorageBackend):
 
     # --- Quizzes ---
     def list_quizzes(self, user_id: str, folder_id: Optional[str] = None) -> List[Dict[str, Any]]:
-        params = {"user_id": f"eq.{user_id}", "order": "created_at.desc"}
+        # Omit heavy `blueprint` column on list views to keep payload fast
+        params = {
+            "user_id": f"eq.{user_id}",
+            "select": "id,user_id,folder_id,title,description,source_files,duration_minutes,questions,is_shared,share_code,created_at,updated_at",
+            "order": "created_at.desc",
+        }
         if folder_id:
             params["folder_id"] = f"eq.{folder_id}"
         return self._request("GET", "qc_quizzes", params)
@@ -717,8 +795,34 @@ class SupabaseStorage(StorageBackend):
             "created_at": now,
             "updated_at": now,
         }
-        rows = self._request("POST", "qc_quizzes", payload=payload)
-        return rows[0]
+        self._request("POST", "qc_quizzes", payload=payload, prefer_minimal=True)
+        return payload
+
+    def create_quizzes_bulk(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if not items:
+            return []
+        now = utc_now_iso()
+        payloads = [
+            {
+                "id": data.get("id") or str(uuid.uuid4()),
+                "user_id": data["user_id"],
+                "folder_id": data["folder_id"],
+                "title": data["title"],
+                "description": data.get("description", ""),
+                "source_files": data.get("source_files", []),
+                "duration_minutes": int(data.get("duration_minutes", 15)),
+                "blueprint": data.get("blueprint", {}),
+                "questions": data.get("questions", []),
+                "is_shared": bool(data.get("is_shared", False)),
+                "share_code": data.get("share_code"),
+                "created_at": now,
+                "updated_at": now,
+            }
+            for data in items
+        ]
+        # Single bulk HTTP POST instead of N sequential inserts (~20x faster on Render -> Supabase)
+        self._request("POST", "qc_quizzes", payload=payloads, prefer_minimal=True)
+        return payloads
 
     def update_quiz(self, quiz_id: str, user_id: str, fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         allowed = {"title", "folder_id", "duration_minutes", "is_shared", "share_code", "description"}
@@ -751,6 +855,17 @@ class SupabaseStorage(StorageBackend):
             "GET",
             "qc_attempts",
             {"user_id": f"eq.{user_id}", "order": "updated_at.desc"},
+        )
+
+    def list_user_attempt_stats(self, user_id: str) -> List[Dict[str, Any]]:
+        return self._request(
+            "GET",
+            "qc_attempts",
+            {
+                "user_id": f"eq.{user_id}",
+                "select": "id,quiz_id,status,score_percent,updated_at",
+                "order": "updated_at.desc",
+            },
         )
 
     def get_attempt(self, attempt_id: str) -> Optional[Dict[str, Any]]:

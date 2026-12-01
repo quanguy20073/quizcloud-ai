@@ -79,6 +79,7 @@ export const api = {
       body: JSON.stringify({ api_key: apiKey }),
     }),
 
+  getWorkspace: () => request("/api/workspace"),
   listFolders: () => request("/api/folders"),
   createFolder: (name, color) =>
     request("/api/folders", {

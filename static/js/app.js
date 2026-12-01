@@ -215,7 +215,7 @@ function setHash(hash) {
 }
 
 async function refreshWorkspaceData() {
-  const [folders, quizzes] = await Promise.all([api.listFolders(), api.listQuizzes()]);
+  const { folders, quizzes } = await api.getWorkspace();
   state.folders = folders;
   state.quizzes = quizzes;
   if (!state.uploadFolderId && folders.length > 0) {
