@@ -118,7 +118,7 @@ class BlueprintTopic(BaseModel):
     title: str
     description: str = ""
     key_concepts: List[str] = Field(default_factory=list)
-    question_count: int = Field(default=3, ge=0, le=100)
+    question_count: int = Field(default=3, ge=0, le=500)
     available_count: Optional[int] = None
     enabled: bool = True
 

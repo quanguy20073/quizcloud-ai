@@ -602,7 +602,7 @@ def generate_batch_quizzes(
     active_count = sum(int(t["question_count"]) for t in topic_dicts if t.get("enabled", True))
     question_bank = bp.get("question_bank") or []
     num_sets = int(body.num_sets or 1)
-    max_q = 150 if question_bank else 60
+    max_q = min(500, len(question_bank)) if question_bank else 100
 
     if active_count <= 0:
         raise HTTPException(status_code=400, detail="Tổng số câu hỏi mỗi đề phải lớn hơn 0.")
@@ -713,7 +713,7 @@ def generate_quiz(
     topic_dicts = [t.model_dump() for t in body.topics]
     active_count = sum(int(t["question_count"]) for t in topic_dicts if t.get("enabled", True))
     question_bank = bp.get("question_bank") or []
-    max_q = 150 if question_bank else 60
+    max_q = min(500, len(question_bank)) if question_bank else 100
     if active_count <= 0:
         raise HTTPException(status_code=400, detail="Tổng số câu hỏi phải lớn hơn 0.")
     if active_count > max_q:

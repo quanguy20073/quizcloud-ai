@@ -1065,12 +1065,13 @@ function renderBlueprintEditor() {
   const bp = state.blueprint;
   const f = state.bpForm;
   const isBank = bp.source_mode === "mcq_bank" && bp.question_bank_count > 0;
-  const maxAllowed = isBank ? Math.min(150, bp.question_bank_count) : 60;
+  const maxAllowed = isBank ? Math.min(500, bp.question_bank_count) : 100;
   const maxSetsAllowed = isBank ? 30 : bp.is_demo ? 3 : 10;
-  const presets = isBank && bp.question_bank_count >= 60 ? [15, 30, 45, 60] : [10, 15, 20, 30];
+  const presets = isBank && bp.question_bank_count >= 100 ? [15, 30, 50, 80, 100] : [10, 20, 30, 50];
   const enabledTopics = f.topics.filter((t) => t.enabled && t.question_count > 0);
   const totalQuestions = enabledTopics.reduce((sum, t) => sum + Number(t.question_count || 0), 0);
   const numSets = Math.max(1, Math.min(maxSetsAllowed, Number(f.numSets || 1)));
+  const maxPerSetForBank = isBank ? Math.max(1, Math.min(maxAllowed, Math.floor(bp.question_bank_count / numSets))) : maxAllowed;
   const grandTotalNeeded = totalQuestions * numSets;
   const bankInsufficient = isBank && grandTotalNeeded > bp.question_bank_count;
 
@@ -1180,7 +1181,7 @@ function renderBlueprintEditor() {
                       <input
                         type="number"
                         min="0"
-                        max="${t.available_count || 60}"
+                        max="${t.available_count || 100}"
                         value="${t.question_count}"
                         data-action="input-topic-count"
                         data-idx="${idx}"
@@ -1218,6 +1219,23 @@ function renderBlueprintEditor() {
         </div>
 
         <div class="field">
+          <label for="bp-custom-total">Tổng số câu mỗi đề (tùy chỉnh tự do, tối đa ${maxAllowed} câu)</label>
+          <div class="row">
+            <input
+              id="bp-custom-total"
+              class="input mono"
+              type="number"
+              min="1"
+              max="${maxAllowed}"
+              value="${totalQuestions}"
+              style="max-width:110px;"
+            />
+            <button type="button" class="btn btn-secondary btn-sm" data-action="apply-custom-total">Áp dụng chia đều</button>
+          </div>
+          <span class="text-xs muted">Nhập bất kỳ số câu nào (vd: 25, 40, 86...) rồi nhấn Enter — hệ thống tự phân bổ đều theo các chương đang bật.</span>
+        </div>
+
+        <div class="field">
           <label for="bp-num-sets">Số lượng bộ đề muốn tạo (không trùng câu hỏi)</label>
           <div class="row">
             <input id="bp-num-sets" class="input mono" type="number" min="1" max="${maxSetsAllowed}" value="${numSets}" style="max-width:96px;" />
@@ -1236,13 +1254,20 @@ function renderBlueprintEditor() {
               ? `
               <div class="alert-box ${bankInsufficient ? "alert-warning" : "alert-info"}" style="padding:10px 12px;margin-top:4px;">
                 ${icon(bankInsufficient ? "alert" : "layers", 16)}
-                <div class="text-xs">
-                  <strong>${numSets} đề × ${totalQuestions} câu = ${grandTotalNeeded} câu</strong> hoàn toàn không trùng nhau.
+                <div class="col text-xs" style="gap:6px;">
+                  <div>
+                    <strong>${numSets} đề × ${totalQuestions} câu = ${grandTotalNeeded} câu</strong> hoàn toàn không trùng nhau.
+                    ${
+                      isBank
+                        ? bankInsufficient
+                          ? `<br/><span style="color:var(--danger);font-weight:700;">Vượt quá ngân hàng (${bp.question_bank_count} câu)! Tối đa ${maxPerSetForBank} câu/đề cho ${numSets} đề.</span>`
+                          : `<br/>Ngân hàng có sẵn <strong>${bp.question_bank_count} câu</strong> — đủ để tách 0% trùng lặp!`
+                        : ""
+                    }
+                  </div>
                   ${
                     isBank
-                      ? bankInsufficient
-                        ? `<br/><span style="color:var(--danger);font-weight:700;">Vượt quá ngân hàng (${bp.question_bank_count} câu)! Hãy giảm số đề tối đa ${Math.max(1, Math.floor(bp.question_bank_count / Math.max(1, totalQuestions)))} đề hoặc giảm số câu/đề xuống ${Math.max(1, Math.floor(bp.question_bank_count / numSets))} câu.</span>`
-                        : `<br/>Ngân hàng có sẵn <strong>${bp.question_bank_count} câu</strong> — đủ để tách 0% trùng lặp!`
+                      ? `<div><button type="button" class="btn btn-soft btn-sm" data-action="scale-total" data-total="${maxPerSetForBank}">Chia tối đa mỗi đề (${maxPerSetForBank} câu/đề)</button></div>`
                       : ""
                   }
                 </div>
@@ -2242,25 +2267,45 @@ async function handleSubmitExam(isTimeout = false) {
   }
 }
 
-function scaleBlueprintTotal(targetTotal) {
+function scaleBlueprintTotal(rawTarget) {
+  const bp = state.blueprint;
+  const isBank = bp && bp.source_mode === "mcq_bank" && bp.question_bank_count > 0;
+  const maxAllowed = isBank ? Math.min(500, bp.question_bank_count) : 100;
   const topics = state.bpForm.topics;
-  const enabled = topics.filter((t) => t.enabled);
-  if (enabled.length === 0) {
+  if (topics.filter((t) => t.enabled).length === 0) {
     topics.forEach((t) => (t.enabled = true));
   }
   const active = topics.filter((t) => t.enabled);
-  const currentSum = active.reduce((s, t) => s + Math.max(1, Number(t.question_count || 1)), 0);
-  let assigned = 0;
-  active.forEach((t, idx) => {
-    if (idx === active.length - 1) {
-      t.question_count = Math.max(1, targetTotal - assigned);
-    } else {
-      const share = Math.max(1, Math.round((Math.max(1, Number(t.question_count || 1)) / currentSum) * targetTotal));
-      t.question_count = share;
-      assigned += share;
+  const maxCapacity = active.reduce((s, t) => s + (t.available_count || maxAllowed), 0);
+  const targetTotal = Math.max(1, Math.min(maxAllowed, maxCapacity, parseInt(rawTarget, 10) || 10));
+
+  // Proportional distribution weighted by available_count (or current count), respecting per-chapter capacity
+  const weights = active.map((t) => Math.max(1, Number(t.available_count || t.question_count || 1)));
+  const weightSum = weights.reduce((a, b) => a + b, 0);
+  const caps = active.map((t) => t.available_count || maxAllowed);
+
+  const counts = active.map((_, i) => Math.min(caps[i], Math.floor((weights[i] / weightSum) * targetTotal)));
+  let assigned = counts.reduce((a, b) => a + b, 0);
+
+  // Distribute remaining slots cleanly across chapters that still have capacity
+  let guard = 0;
+  while (assigned < targetTotal && guard < targetTotal + active.length + 5) {
+    let progressed = false;
+    for (let i = 0; i < active.length && assigned < targetTotal; i++) {
+      if (counts[i] < caps[i]) {
+        counts[i] += 1;
+        assigned += 1;
+        progressed = true;
+      }
     }
+    if (!progressed) break;
+    guard += 1;
+  }
+
+  active.forEach((t, i) => {
+    t.question_count = counts[i];
   });
-  state.bpForm.durationMinutes = Math.max(5, Math.round(targetTotal * 1.2));
+  state.bpForm.durationMinutes = Math.max(5, Math.min(240, Math.round(assigned * 1.1)));
   render();
 }
 
@@ -2577,7 +2622,7 @@ function bindWorkspaceEvents() {
   appEl.querySelectorAll('[data-action="inc-topic"]').forEach((b) =>
     b.addEventListener("click", () => {
       const t = state.bpForm.topics[Number(b.dataset.idx)];
-      const cap = t.available_count || 60;
+      const cap = t.available_count || 100;
       t.enabled = true;
       t.question_count = Math.min(cap, Number(t.question_count || 0) + 1);
       render();
@@ -2587,7 +2632,7 @@ function bindWorkspaceEvents() {
   appEl.querySelectorAll('[data-action="input-topic-count"]').forEach((inp) =>
     inp.addEventListener("change", () => {
       const t = state.bpForm.topics[Number(inp.dataset.idx)];
-      const cap = t.available_count || 60;
+      const cap = t.available_count || 100;
       const val = Math.max(0, Math.min(cap, parseInt(inp.value, 10) || 0));
       t.question_count = val;
       if (val > 0) t.enabled = true;
@@ -2610,6 +2655,20 @@ function bindWorkspaceEvents() {
 
   document.getElementById("bp-quiz-title")?.addEventListener("input", (e) => {
     state.bpForm.title = e.target.value;
+  });
+  const customTotalInput = document.getElementById("bp-custom-total");
+  if (customTotalInput) {
+    customTotalInput.addEventListener("change", () => scaleBlueprintTotal(customTotalInput.value));
+    customTotalInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        scaleBlueprintTotal(customTotalInput.value);
+      }
+    });
+  }
+  appEl.querySelector('[data-action="apply-custom-total"]')?.addEventListener("click", () => {
+    const inp = document.getElementById("bp-custom-total");
+    if (inp) scaleBlueprintTotal(inp.value);
   });
   document.getElementById("bp-num-sets")?.addEventListener("change", (e) => {
     const bp = state.blueprint;

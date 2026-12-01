@@ -610,8 +610,8 @@ def generate_quiz_with_ai(
         raise ValueError("Cần chọn ít nhất 1 chủ đề với số lượng câu hỏi lớn hơn 0.")
 
     total_questions = sum(int(t["question_count"]) for t in active_topics)
-    if total_questions > 60:
-        raise ValueError("Mỗi lần tạo đề tối đa 60 câu hỏi để đảm bảo chất lượng câu hỏi tốt nhất.")
+    if total_questions > 100:
+        raise ValueError("Mỗi lần tạo đề bằng AI tối đa 100 câu hỏi để đảm bảo chất lượng và tốc độ tốt nhất.")
 
     # Use ultra-fast gemini-3.5-flash-lite for structured MCQ generation (5-8x faster than frontier reasoning)
     fast_model = "gemini-3.5-flash-lite"
