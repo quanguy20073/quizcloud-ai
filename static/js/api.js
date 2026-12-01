@@ -201,6 +201,7 @@ export const api = {
       body: JSON.stringify({ only_missing: Boolean(onlyMissing) }),
     }),
 
+  getPublicCatalog: () => request("/api/public/catalog"),
   getSharedQuiz: (shareCode) => request(`/api/share/${encodeURIComponent(shareCode)}`),
   cloneSharedQuiz: (shareCode, folderId = "") =>
     request(

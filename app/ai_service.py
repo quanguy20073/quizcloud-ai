@@ -103,7 +103,7 @@ QUIZ_JSON_SCHEMA: Dict[str, Any] = {
                     },
                     "explanation": {
                         "type": "string",
-                        "description": "Giải thích chi tiết, chuẩn học thuật bằng Markdown (3 ý: **Vì sao đúng:** ..., **Phân tích phương án nhiễu:** ..., **Mẹo ghi nhớ:** ...). Không chỉ gọi tên chữ cái A/B/C/D mà nêu cụm từ khóa đặc trưng của từng phương án để đúng cả khi xáo trộn đáp án.",
+                        "description": "Giải thích chi tiết, chính xác vì sao đáp án đúng là chính xác (chỉ giải thích đáp án đúng, không phân tích lan man các đáp án sai). Không gọi đáp án bằng chữ cái A/B/C/D.",
                     },
                     "source_excerpt": {
                         "type": "string",
@@ -141,10 +141,7 @@ Quy tắc BẮT BUỘC:
 2. Sinh ĐÚNG SỐ LƯỢNG câu hỏi cho từng `topic_id` được yêu cầu.
 3. Ngôn ngữ rõ ràng, chuẩn ngữ pháp tiếng Việt (Unicode NFC), KHÔNG ghi A./B./C./D. vào đầu phần tử trong `options`.
 4. Mỗi câu có ĐÚNG 4 phương án riêng biệt, chỉ 1 đáp án đúng, phân bổ đều vị trí đúng (0, 1, 2, 3).
-5. `explanation` viết chi tiết, súc tích theo đúng 3 ý (xuống dòng bằng \\n):
-   - **Vì sao đúng:** Giải thích rõ bản chất/cơ sở kiến thức theo tài liệu (in đậm từ khóa chính).
-   - **Phân tích phương án nhiễu:** Chỉ rõ điểm sai/thiếu của các phương án còn lại (gọi bằng cụm từ khóa ngắn trong ngoặc kép, KHÔNG chỉ ghi chữ cái A/B/C/D vì đáp án có thể bị xáo trộn).
-   - **Mẹo ghi nhớ:** 1 câu chốt ngắn giúp nhớ lâu.
+5. `explanation` CHỈ giải thích vì sao đáp án đúng là chính xác: viết rõ ràng, súc tích, chuẩn kiến thức trong 2–4 câu (in đậm từ khóa cốt lõi bằng **...**), TUYỆT ĐỐI KHÔNG giải thích các đáp án sai và KHÔNG ghi chữ cái A/B/C/D (vì đáp án có thể bị xáo trộn).
 6. `source_excerpt` ghi rõ tên mục/chương hoặc trích dẫn ý căn cứ trong tài liệu (8–20 từ)."""
 
 
@@ -1111,7 +1108,7 @@ EXPLAIN_SINGLE_SCHEMA: Dict[str, Any] = {
     "properties": {
         "explanation": {
             "type": "string",
-            "description": "Lời giải thích chi tiết bằng tiếng Việt chuẩn Markdown gồm 3 phần: **Vì sao đúng:**, **Phân tích các phương án sai:**, **Mẹo ghi nhớ:**",
+            "description": "Lời giải thích chi tiết, chính xác vì sao đáp án đúng là chính xác (CHỈ giải thích đáp án đúng, không phân tích các phương án sai)",
         },
         "source_excerpt": {
             "type": "string",
@@ -1132,7 +1129,7 @@ EXPLAIN_BATCH_SCHEMA: Dict[str, Any] = {
                     "id": {"type": "string", "description": "Đúng mã id của câu hỏi được cung cấp"},
                     "explanation": {
                         "type": "string",
-                        "description": "Lời giải thích chi tiết gồm **Vì sao đúng:**, **Phân tích các phương án sai:**, **Mẹo ghi nhớ:**",
+                        "description": "Lời giải thích chi tiết, chính xác CHỈ dành cho đáp án đúng (không phân tích các phương án sai)",
                     },
                     "source_excerpt": {
                         "type": "string",
@@ -1147,16 +1144,14 @@ EXPLAIN_BATCH_SCHEMA: Dict[str, Any] = {
 }
 
 EXPLAIN_SYSTEM_INSTRUCTION = """Bạn là giảng viên đại học và chuyên gia luyện thi trắc nghiệm tiếng Việt có độ chính xác học thuật cực cao.
-Nhiệm vụ: Viết lời giải thích CHI TIẾT, CHÍNH XÁC, DỄ HIỂU cho các câu hỏi trắc nghiệm đã có đáp án đúng.
+Nhiệm vụ: Viết lời giải thích CHI TIẾT, CHÍNH XÁC, DỄ HIỂU cho **ĐÁP ÁN ĐÚNG** của câu hỏi trắc nghiệm.
 
 QUY TẮC BẮT BUỘC:
-1. Bám sát đáp án đúng được cung cấp. Nếu có <GIAO_TRINH_THAM_KHAO>, BẮT BUỘC ưu tiên đối chiếu, bám sát thuật ngữ và trích dẫn luận điểm/mục kiến thức từ giáo trình tham khảo đó. Không bịa số liệu hay trích dẫn giả.
-2. Trình bày `explanation` bằng tiếng Việt chuẩn Unicode NFC theo đúng 3 phần rõ ràng (phân tách bằng xuống dòng \\n):
-   **Vì sao đúng:** Giải thích mạch lạc cơ sở lý luận/khái niệm/luật/quy tắc khiến phương án đúng chính xác (in đậm các từ khóa trọng tâm bằng **...**).
-   **Phân tích các phương án sai:** Dùng gạch đầu dòng ngắn (`- `) chỉ rõ từng phương án nhiễu sai ở chỗ nào (sai bản chất, đánh tráo khái niệm, thiếu ý, hay thừa/thu hẹp phạm vi).
-   **Mẹo ghi nhớ:** 1 câu chốt súc tích (10–25 từ) giúp người học nhớ ngay khi gặp lại.
-3. QUAN TRỌNG VỀ XÁO TRỘN ĐÁP ÁN: Khi thi, thứ tự A/B/C/D sẽ bị xáo trộn! Vì vậy TUYỆT ĐỐI KHÔNG chỉ viết "Phương án A đúng, B/C/D sai". Luôn gọi phương án bằng cụm từ khóa ngắn gọn đặc trưng trong ngoặc kép (ví dụ: `"Phát triển toàn diện..."`, `"Tập trung hạ tầng giao thông..."`).
-4. `source_excerpt`: Nếu tìm thấy trong giáo trình tham khảo, ghi rõ tên giáo trình + chương/mục/luận điểm ngắn gọn; nếu không, giữ/làm rõ căn cứ chương mục gốc của câu hỏi."""
+1. CHỈ giải thích **đáp án đúng** — làm rõ cơ sở lý luận, bản chất kiến thức, quy định hoặc khái niệm cốt lõi chứng minh đáp án này chính xác (in đậm các từ khóa trọng tâm bằng **...**).
+2. TUYỆT ĐỐI KHÔNG giải thích hay liệt kê phân tích các phương án sai/nhiễu. Viết tập trung, mạch lạc trong 2–4 câu (có thể kèm 1 dòng ngắn **Mẹo ghi nhớ:** nếu hữu ích).
+3. Nếu có <GIAO_TRINH_THAM_KHAO>, BẮT BUỘC ưu tiên đối chiếu, bám sát thuật ngữ và trích dẫn chính xác luận điểm/mục kiến thức từ giáo trình tham khảo đó. Không bịa số liệu hay trích dẫn giả.
+4. KHÔNG gọi đáp án bằng chữ cái A/B/C/D (vì thứ tự đáp án có thể bị xáo trộn khi thi) — hãy diễn đạt trực tiếp theo nội dung kiến thức của đáp án đúng.
+5. Dùng tiếng Việt chuẩn Unicode NFC. `source_excerpt` ghi rõ tên giáo trình + chương/mục nếu đối chiếu từ giáo trình, hoặc giữ/làm rõ căn cứ chương mục gốc của câu hỏi."""
 
 
 def is_generic_explanation(explanation: Optional[str]) -> bool:
@@ -1178,16 +1173,11 @@ def _format_question_for_explain(q: Dict[str, Any]) -> str:
     options = q.get("options") or []
     corr = int(q.get("correct_index") or 0)
     correct_text = options[corr] if 0 <= corr < len(options) else ""
-    wrong_lines = []
-    for i, opt in enumerate(options):
-        if i != corr:
-            wrong_lines.append(f"  - Phương án nhiễu: {opt}")
     lines = [
         f"ID: {q.get('id', '')}",
         f"Chủ đề/Chương: {q.get('topic_title', '')}",
         f"Câu hỏi: {q.get('question', '')}",
-        f"Đáp án ĐÚNG (đã xác minh): {correct_text}",
-        *wrong_lines,
+        f"Đáp án ĐÚNG (chỉ giải thích đáp án này): {correct_text}",
     ]
     if q.get("source_excerpt"):
         lines.append(f"Căn cứ gốc: {q['source_excerpt']}")
@@ -1295,8 +1285,8 @@ def explain_quiz_batch_with_ai(
     idf_map = _build_idf(passages) if passages else {}
     all_ref_titles = [str(d.get("document_title") or "Giáo trình tham khảo") for d in ref_docs]
 
-    # Batch size of 8 keeps every explanation rich & detailed while finishing 80 questions in ~10-15s
-    batch_size = 8
+    # Batch size of 12 finishes 80 questions in ~2 parallel waves (~6-9s) since explanations focus strictly on the correct answer
+    batch_size = 12
     batches: List[List[int]] = [
         target_indices[i : i + batch_size] for i in range(0, len(target_indices), batch_size)
     ]

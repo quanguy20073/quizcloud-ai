@@ -143,6 +143,7 @@ class SharedFolderQuizItem(BaseModel):
     duration_minutes: int
     question_count: int
     source_files: List[str] = Field(default_factory=list)
+    is_free_preview: bool = False
     created_at: str
 
 
@@ -157,6 +158,39 @@ class SharedFolderOut(BaseModel):
     quiz_count: int = 0
     access_token: Optional[str] = None
     quizzes: List[SharedFolderQuizItem] = Field(default_factory=list)
+    free_quizzes: List[SharedFolderQuizItem] = Field(default_factory=list)
+    locked_preview: List[SharedFolderQuizItem] = Field(default_factory=list)
+
+
+class PublicFreeQuizItem(BaseModel):
+    id: str
+    title: str
+    description: str = ""
+    duration_minutes: int
+    question_count: int
+    folder_id: str
+    folder_name: str = ""
+    folder_color: str = "#7C3AED"
+    owner_name: Optional[str] = None
+    share_code: Optional[str] = None
+    created_at: str
+
+
+class PublicProtectedFolderItem(BaseModel):
+    folder_id: str
+    folder_name: str
+    folder_color: str = "#7C3AED"
+    owner_name: Optional[str] = None
+    share_code: str
+    has_password: bool = True
+    total_quiz_count: int = 0
+    free_quiz_count: int = 0
+    locked_quiz_count: int = 0
+
+
+class PublicCatalogOut(BaseModel):
+    free_quizzes: List[PublicFreeQuizItem] = Field(default_factory=list)
+    protected_folders: List[PublicProtectedFolderItem] = Field(default_factory=list)
 
 
 # ---------- Blueprint & Quiz ----------

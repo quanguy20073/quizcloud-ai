@@ -1591,6 +1591,74 @@ button {
   gap: 10px;
 }
 
+/* Smooth scrolling virtualization & layout containment */
+.quiz-card,
+.review-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 220px;
+}
+
+.nav-grid {
+  contain: layout style;
+}
+
+.question-card {
+  contain: layout style;
+}
+
+/* Free Access & Password-Protected Sections */
+.section-block {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.section-heading-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.locked-preview-card {
+  position: relative;
+  border-style: dashed;
+  opacity: 0.92;
+  background: var(--bg-subtle);
+}
+
+.locked-preview-card:hover {
+  border-color: var(--primary);
+  opacity: 1;
+}
+
+.free-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 700;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background var(--transition), color var(--transition), border-color var(--transition);
+}
+
+.free-pill-btn.active {
+  background: var(--success-soft);
+  color: var(--success);
+  border-color: var(--success-border);
+}
+
+.free-pill-btn:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
 /* ---------- Modal Dialog ---------- */
 .modal-dialog {
   border: none;
@@ -1604,7 +1672,6 @@ button {
 
 .modal-dialog::backdrop {
   background: rgba(15, 23, 42, 0.55);
-  backdrop-filter: blur(4px);
 }
 
 .modal-card {

@@ -951,9 +951,103 @@ Tôn giáo là một hình thái ý thức xã hội phản ánh hư ảo hiện
         del_ref = client.delete(f"/api/folders/{folder['id']}/references/{ref_doc['id']}", headers=h_owner)
         assert del_ref.status_code == 200
         assert client.get(f"/api/folders/{folder['id']}/references", headers=h_owner).json() == []
+
+        # 3f. Confirm prompt focuses strictly on the correct answer (no distractor list sent)
+        assert "Phương án nhiễu:" not in captured_inputs[0]
+        assert "Đáp án ĐÚNG (chỉ giải thích đáp án này):" in captured_inputs[0]
     finally:
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)
         get_settings.cache_clear()
+
+
+def test_free_access_catalog_and_locked_folder_preview(client: TestClient):
+    """Verify Free Access section on top + Password-Protected section below without leaking private content."""
+    owner = client.post("/api/auth/register", json={"display_name": "Chủ Khóa Học"}).json()
+    h_owner = {"X-Device-Token": owner["device_token"]}
+    guest = client.post("/api/auth/register", json={"display_name": "Khách Dùng Thử", "guest_mode": True}).json()
+    h_guest = {"X-Device-Token": guest["device_token"]}
+
+    # Shared password-protected folder + 1 private folder that MUST NEVER leak
+    pub_folder = client.post("/api/folders", json={"name": "Trọn bộ CNXHKH", "color": "#7C3AED"}, headers=h_owner).json()
+    priv_folder = client.post("/api/folders", json={"name": "Thư mục Riêng Tư", "color": "#DC2626"}, headers=h_owner).json()
+
+    bp = client.post(f"/api/blueprints/sample?folder_id={pub_folder['id']}", headers=h_owner).json()
+    q_free = client.post(
+        "/api/quizzes/generate",
+        json={
+            "blueprint_id": bp["id"],
+            "folder_id": pub_folder["id"],
+            "title": "Đề Dùng Thử 01",
+            "duration_minutes": 10,
+            "topics": bp["topics"],
+            "use_demo": True,
+        },
+        headers=h_owner,
+    ).json()
+    q_locked = client.post(
+        "/api/quizzes/generate",
+        json={
+            "blueprint_id": bp["id"],
+            "folder_id": pub_folder["id"],
+            "title": "Đề Nâng Cao 02 (Khóa MK)",
+            "duration_minutes": 15,
+            "topics": bp["topics"],
+            "use_demo": True,
+        },
+        headers=h_owner,
+    ).json()
+
+    # Mark q_free as Free Access (is_shared=True), keep q_locked private under folder password
+    client.patch(f"/api/quizzes/{q_free['id']}", json={"is_shared": True}, headers=h_owner)
+    shared_f = client.patch(
+        f"/api/folders/{pub_folder['id']}",
+        json={"is_shared": True, "share_password": "vip2026"},
+        headers=h_owner,
+    ).json()
+
+    # 1. Public catalog shows Free Access quizzes on top & password-protected folders below (never private folders!)
+    cat = client.get("/api/public/catalog").json()
+    assert len(cat["free_quizzes"]) == 1
+    assert cat["free_quizzes"][0]["id"] == q_free["id"]
+    assert len(cat["protected_folders"]) == 1
+    pf = cat["protected_folders"][0]
+    assert pf["folder_name"] == "Trọn bộ CNXHKH"
+    assert pf["has_password"] is True
+    assert pf["total_quiz_count"] == 2
+    assert pf["free_quiz_count"] == 1
+    assert pf["locked_quiz_count"] == 1
+    assert all(f["folder_id"] != priv_folder["id"] for f in cat["protected_folders"])
+
+    # 2. Locked shared folder view splits into free_quizzes (playable) + locked_preview (metadata only)
+    sf_locked = client.get(f"/api/share/folder/{shared_f['share_code']}").json()
+    assert sf_locked["locked"] is True
+    assert sf_locked["quizzes"] == []
+    assert [q["id"] for q in sf_locked["free_quizzes"]] == [q_free["id"]]
+    assert [q["id"] for q in sf_locked["locked_preview"]] == [q_locked["id"]]
+
+    # 3. Guest can IMMEDIATELY open & practice the Free Access quiz WITHOUT a password!
+    assert client.get(f"/api/quizzes/{q_free['id']}", headers=h_guest).status_code == 200
+    free_att = client.post(f"/api/quizzes/{q_free['id']}/attempts/start", json={"mode": "practice"}, headers=h_guest)
+    assert free_att.status_code == 200
+
+    # 4. Guest CANNOT open the locked quiz without unlocking the folder password!
+    assert client.get(f"/api/quizzes/{q_locked['id']}", headers=h_guest).status_code == 403
+
+    # 5. Once unlocked with password, guest can open & take q_locked too!
+    unlocked = client.post(
+        f"/api/share/folder/{shared_f['share_code']}/unlock",
+        json={"password": "vip2026"},
+    ).json()
+    assert unlocked["locked"] is False
+    assert len(unlocked["quizzes"]) == 2
+    assert (
+        client.get(
+            f"/api/quizzes/{q_locked['id']}",
+            headers={**h_guest, "X-Folder-Access-Token": unlocked["access_token"]},
+        ).status_code
+        == 200
+    )
+
 
 
 

@@ -57,8 +57,10 @@ class StorageBackend:
     def update_folder(self, folder_id: str, user_id: str, fields: Dict[str, Any]) -> Optional[Dict[str, Any]]: ...
     def delete_folder(self, folder_id: str, user_id: str) -> bool: ...
 
-    # Quizzes by folder (for shared folder view)
+    # Quizzes by folder & public showcase (for shared folder & Free Access portal)
     def list_quizzes_in_folder(self, folder_id: str) -> List[Dict[str, Any]]: ...
+    def list_public_shared_folders(self) -> List[Dict[str, Any]]: ...
+    def list_public_shared_quizzes(self) -> List[Dict[str, Any]]: ...
 
     # Blueprints & Folder Reference Textbooks
     def create_blueprint(self, data: Dict[str, Any]) -> Dict[str, Any]: ...
@@ -347,6 +349,23 @@ class SQLiteStorage(StorageBackend):
             rows = conn.execute(
                 "SELECT * FROM qc_quizzes WHERE folder_id = ? ORDER BY created_at ASC",
                 (folder_id,),
+            ).fetchall()
+            return [
+                self._decode_row(r, json_fields=("source_files", "blueprint", "questions"), bool_fields=("is_shared",))
+                for r in rows
+            ]
+
+    def list_public_shared_folders(self) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM qc_folders WHERE is_shared = 1 AND share_code IS NOT NULL ORDER BY created_at DESC"
+            ).fetchall()
+            return [self._decode_row(r, bool_fields=("is_shared",)) for r in rows]
+
+    def list_public_shared_quizzes(self) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM qc_quizzes WHERE is_shared = 1 ORDER BY created_at ASC"
             ).fetchall()
             return [
                 self._decode_row(r, json_fields=("source_files", "blueprint", "questions"), bool_fields=("is_shared",))
@@ -733,7 +752,36 @@ class SupabaseStorage(StorageBackend):
             self.headers["Authorization"] = f"Bearer {clean_key}"
         self._client = httpx.Client(timeout=30.0)
         self._token_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
+        self._read_cache: Dict[str, tuple[float, Any]] = {}
         self._cache_lock = threading.Lock()
+
+    def _cache_get(self, key: str) -> Any:
+        now = time.monotonic()
+        with self._cache_lock:
+            hit = self._read_cache.get(key)
+            if hit and hit[0] > now:
+                val = hit[1]
+                if isinstance(val, list):
+                    return [dict(x) if isinstance(x, dict) else x for x in val]
+                if isinstance(val, dict):
+                    return dict(val)
+                return val
+        return None
+
+    def _cache_set(self, key: str, value: Any, ttl: float = 25.0) -> None:
+        with self._cache_lock:
+            if len(self._read_cache) > 256:
+                self._read_cache.clear()
+            self._read_cache[key] = (time.monotonic() + ttl, value)
+
+    def _cache_invalidate(self, *prefixes: str) -> None:
+        with self._cache_lock:
+            if not prefixes:
+                self._read_cache.clear()
+                return
+            for k in list(self._read_cache.keys()):
+                if any(k.startswith(p) for p in prefixes):
+                    self._read_cache.pop(k, None)
 
     def _request(
         self,
@@ -814,11 +862,24 @@ class SupabaseStorage(StorageBackend):
 
     # --- Folders ---
     def list_folders(self, user_id: str) -> List[Dict[str, Any]]:
-        return self._request("GET", "qc_folders", {"user_id": f"eq.{user_id}", "order": "created_at.asc"})
+        ck = f"folders:{user_id}"
+        cached = self._cache_get(ck)
+        if cached is not None:
+            return cached
+        rows = self._request("GET", "qc_folders", {"user_id": f"eq.{user_id}", "order": "created_at.asc"})
+        self._cache_set(ck, rows, ttl=25.0)
+        return [dict(r) for r in rows]
 
     def get_folder(self, folder_id: str) -> Optional[Dict[str, Any]]:
+        ck = f"folder:{folder_id}"
+        cached = self._cache_get(ck)
+        if cached is not None:
+            return cached
         rows = self._request("GET", "qc_folders", {"id": f"eq.{folder_id}", "limit": "1"})
-        return rows[0] if rows else None
+        if rows:
+            self._cache_set(ck, rows[0], ttl=25.0)
+            return dict(rows[0])
+        return None
 
     def get_folder_by_share_code(self, share_code: str) -> Optional[Dict[str, Any]]:
         rows = self._request(
@@ -839,6 +900,7 @@ class SupabaseStorage(StorageBackend):
             "updated_at": now,
         }
         rows = self._request("POST", "qc_folders", payload=payload)
+        self._cache_invalidate(f"folders:{user_id}", "public:")
         return rows[0]
 
     def update_folder(self, folder_id: str, user_id: str, fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -853,14 +915,20 @@ class SupabaseStorage(StorageBackend):
             {"id": f"eq.{folder_id}", "user_id": f"eq.{user_id}"},
             payload=payload,
         )
+        self._cache_invalidate(f"folders:{user_id}", f"folder:{folder_id}", "public:")
         return rows[0] if rows else None
 
     def delete_folder(self, folder_id: str, user_id: str) -> bool:
         rows = self._request("DELETE", "qc_folders", {"id": f"eq.{folder_id}", "user_id": f"eq.{user_id}"})
+        self._cache_invalidate(f"folders:{user_id}", f"folder:{folder_id}", f"quizzes:{user_id}", f"folder_quizzes:{folder_id}", "public:")
         return bool(rows)
 
     def list_quizzes_in_folder(self, folder_id: str) -> List[Dict[str, Any]]:
-        return self._request(
+        ck = f"folder_quizzes:{folder_id}"
+        cached = self._cache_get(ck)
+        if cached is not None:
+            return cached
+        rows = self._request(
             "GET",
             "qc_quizzes",
             {
@@ -869,6 +937,42 @@ class SupabaseStorage(StorageBackend):
                 "order": "created_at.asc",
             },
         )
+        self._cache_set(ck, rows, ttl=25.0)
+        return [dict(r) for r in rows]
+
+    def list_public_shared_folders(self) -> List[Dict[str, Any]]:
+        ck = "public:folders"
+        cached = self._cache_get(ck)
+        if cached is not None:
+            return cached
+        rows = self._request(
+            "GET",
+            "qc_folders",
+            {
+                "is_shared": "eq.true",
+                "share_code": "not.is.null",
+                "order": "created_at.desc",
+            },
+        )
+        self._cache_set(ck, rows, ttl=20.0)
+        return [dict(r) for r in rows]
+
+    def list_public_shared_quizzes(self) -> List[Dict[str, Any]]:
+        ck = "public:quizzes"
+        cached = self._cache_get(ck)
+        if cached is not None:
+            return cached
+        rows = self._request(
+            "GET",
+            "qc_quizzes",
+            {
+                "is_shared": "eq.true",
+                "select": "id,user_id,folder_id,title,description,source_files,duration_minutes,questions,is_shared,share_code,created_at,updated_at",
+                "order": "created_at.asc",
+            },
+        )
+        self._cache_set(ck, rows, ttl=20.0)
+        return [dict(r) for r in rows]
 
     # --- Blueprints ---
     def create_blueprint(self, data: Dict[str, Any]) -> Dict[str, Any]:
@@ -932,6 +1036,10 @@ class SupabaseStorage(StorageBackend):
 
     # --- Quizzes ---
     def list_quizzes(self, user_id: str, folder_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        ck = f"quizzes:{user_id}:{folder_id or 'all'}"
+        cached = self._cache_get(ck)
+        if cached is not None:
+            return cached
         # Omit heavy `blueprint` column on list views to keep payload fast
         params = {
             "user_id": f"eq.{user_id}",
@@ -940,11 +1048,20 @@ class SupabaseStorage(StorageBackend):
         }
         if folder_id:
             params["folder_id"] = f"eq.{folder_id}"
-        return self._request("GET", "qc_quizzes", params)
+        rows = self._request("GET", "qc_quizzes", params)
+        self._cache_set(ck, rows, ttl=25.0)
+        return [dict(r) for r in rows]
 
     def get_quiz(self, quiz_id: str) -> Optional[Dict[str, Any]]:
+        ck = f"quiz:{quiz_id}"
+        cached = self._cache_get(ck)
+        if cached is not None:
+            return cached
         rows = self._request("GET", "qc_quizzes", {"id": f"eq.{quiz_id}", "limit": "1"})
-        return rows[0] if rows else None
+        if rows:
+            self._cache_set(ck, rows[0], ttl=25.0)
+            return dict(rows[0])
+        return None
 
     def get_quiz_by_share_code(self, share_code: str) -> Optional[Dict[str, Any]]:
         rows = self._request(
@@ -972,6 +1089,7 @@ class SupabaseStorage(StorageBackend):
             "updated_at": now,
         }
         self._request("POST", "qc_quizzes", payload=payload, prefer_minimal=True)
+        self._cache_invalidate(f"quizzes:{data['user_id']}", f"folder_quizzes:{data['folder_id']}", "public:")
         return payload
 
     def create_quizzes_bulk(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -998,6 +1116,7 @@ class SupabaseStorage(StorageBackend):
         ]
         # Single bulk HTTP POST instead of N sequential inserts (~20x faster on Render -> Supabase)
         self._request("POST", "qc_quizzes", payload=payloads, prefer_minimal=True)
+        self._cache_invalidate(f"quizzes:{items[0]['user_id']}", f"folder_quizzes:{items[0]['folder_id']}", "public:")
         return payloads
 
     def update_quiz(self, quiz_id: str, user_id: str, fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1012,10 +1131,12 @@ class SupabaseStorage(StorageBackend):
             {"id": f"eq.{quiz_id}", "user_id": f"eq.{user_id}"},
             payload=payload,
         )
+        self._cache_invalidate(f"quiz:{quiz_id}", f"quizzes:{user_id}", "folder_quizzes:", "public:")
         return rows[0] if rows else None
 
     def delete_quiz(self, quiz_id: str, user_id: str) -> bool:
         rows = self._request("DELETE", "qc_quizzes", {"id": f"eq.{quiz_id}", "user_id": f"eq.{user_id}"})
+        self._cache_invalidate(f"quiz:{quiz_id}", f"quizzes:{user_id}", "folder_quizzes:", "public:")
         return bool(rows)
 
     # --- Attempts ---

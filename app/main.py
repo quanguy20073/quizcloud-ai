@@ -56,6 +56,9 @@ from app.models import (
     GenerateQuizRequest,
     IdentifyResponse,
     IpMatchedProfile,
+    PublicCatalogOut,
+    PublicFreeQuizItem,
+    PublicProtectedFolderItem,
     QuizDetail,
     QuizQuestion,
     QuizSummary,
@@ -231,6 +234,22 @@ def _build_shared_folder_out(
     has_pw = bool(pw_hash)
     quizzes_raw = storage.list_quizzes_in_folder(folder["id"])
 
+    def _to_item(q: Dict[str, Any]) -> SharedFolderQuizItem:
+        return SharedFolderQuizItem(
+            id=q["id"],
+            title=q["title"],
+            description=q.get("description", ""),
+            duration_minutes=int(q["duration_minutes"]),
+            question_count=len(q.get("questions") or []),
+            source_files=q.get("source_files", []),
+            is_free_preview=bool(q.get("is_shared", False)),
+            created_at=q["created_at"],
+        )
+
+    all_items = [_to_item(q) for q in quizzes_raw]
+    free_items = [it for it in all_items if it.is_free_preview]
+    locked_items = [it for it in all_items if not it.is_free_preview]
+
     if not unlocked:
         return SharedFolderOut(
             locked=True,
@@ -240,24 +259,14 @@ def _build_shared_folder_out(
             folder_color=folder.get("color", "#7C3AED"),
             owner_name=owner_name,
             share_code=folder["share_code"],
-            quiz_count=len(quizzes_raw),
+            quiz_count=len(all_items),
             access_token=None,
             quizzes=[],
+            free_quizzes=free_items,
+            locked_preview=locked_items,
         )
 
     token = make_folder_access_token(folder["id"], folder["share_code"], pw_hash)
-    items = [
-        SharedFolderQuizItem(
-            id=q["id"],
-            title=q["title"],
-            description=q.get("description", ""),
-            duration_minutes=int(q["duration_minutes"]),
-            question_count=len(q.get("questions") or []),
-            source_files=q.get("source_files", []),
-            created_at=q["created_at"],
-        )
-        for q in quizzes_raw
-    ]
     return SharedFolderOut(
         locked=False,
         has_password=has_pw,
@@ -266,9 +275,11 @@ def _build_shared_folder_out(
         folder_color=folder.get("color", "#7C3AED"),
         owner_name=owner_name,
         share_code=folder["share_code"],
-        quiz_count=len(items),
+        quiz_count=len(all_items),
         access_token=token,
-        quizzes=items,
+        quizzes=all_items,
+        free_quizzes=free_items,
+        locked_preview=[],
     )
 
 
@@ -1347,6 +1358,73 @@ async def explain_all_questions_in_quiz(
         used_reference_titles=batch_res.get("used_reference_titles") or [],
         questions=[QuizQuestion(**q) for q in updated_questions],
     )
+
+
+@app.get("/api/public/catalog", response_model=PublicCatalogOut)
+async def get_public_catalog() -> PublicCatalogOut:
+    """Public Free Access showcase: explicitly free quizzes on top + password-protected shared folders below."""
+    storage = get_storage()
+    shared_folders, shared_quizzes = await asyncio.gather(
+        asyncio.to_thread(storage.list_public_shared_folders),
+        asyncio.to_thread(storage.list_public_shared_quizzes),
+    )
+
+    folder_map: Dict[str, Dict[str, Any]] = {f["id"]: f for f in shared_folders}
+    owner_cache: Dict[str, Optional[str]] = {}
+
+    def _owner_name(uid: str) -> Optional[str]:
+        if uid not in owner_cache:
+            u = storage.get_user_by_id(uid)
+            owner_cache[uid] = u["display_name"] if u else None
+        return owner_cache[uid]
+
+    # Build folder summaries in parallel
+    folder_quiz_lists = await asyncio.gather(
+        *[asyncio.to_thread(storage.list_quizzes_in_folder, f["id"]) for f in shared_folders]
+    ) if shared_folders else []
+
+    protected_folders: List[PublicProtectedFolderItem] = []
+    for f, q_list in zip(shared_folders, folder_quiz_lists):
+        free_cnt = sum(1 for q in q_list if q.get("is_shared"))
+        total_cnt = len(q_list)
+        protected_folders.append(
+            PublicProtectedFolderItem(
+                folder_id=f["id"],
+                folder_name=f["name"],
+                folder_color=f.get("color", "#7C3AED"),
+                owner_name=_owner_name(f["user_id"]),
+                share_code=f["share_code"],
+                has_password=bool(f.get("share_password_hash")),
+                total_quiz_count=total_cnt,
+                free_quiz_count=free_cnt,
+                locked_quiz_count=max(0, total_cnt - free_cnt),
+            )
+        )
+
+    free_quizzes: List[PublicFreeQuizItem] = []
+    for q in shared_quizzes:
+        f_obj = folder_map.get(q["folder_id"])
+        if f_obj is None:
+            f_obj = await asyncio.to_thread(storage.get_folder, q["folder_id"])
+            if f_obj:
+                folder_map[f_obj["id"]] = f_obj
+        free_quizzes.append(
+            PublicFreeQuizItem(
+                id=q["id"],
+                title=q["title"],
+                description=q.get("description", ""),
+                duration_minutes=int(q["duration_minutes"]),
+                question_count=len(q.get("questions") or []),
+                folder_id=q["folder_id"],
+                folder_name=f_obj["name"] if f_obj else "",
+                folder_color=(f_obj.get("color") or "#7C3AED") if f_obj else "#7C3AED",
+                owner_name=_owner_name(q["user_id"]),
+                share_code=q.get("share_code"),
+                created_at=q["created_at"],
+            )
+        )
+
+    return PublicCatalogOut(free_quizzes=free_quizzes, protected_folders=protected_folders)
 
 
 @app.get("/api/share/folder/{share_code}", response_model=SharedFolderOut)
