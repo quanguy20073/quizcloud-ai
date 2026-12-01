@@ -551,5 +551,174 @@ D. Bốn
     assert q4["correct_index"] == 3
 
 
+def test_guest_mode_isolation_and_owner_access_code(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    """Verify Guest-Only share mode blocks all creator/AI/clone APIs and OWNER_ACCESS_CODE locks root app."""
+    from app.config import get_settings
+
+    ip_owner = {"X-Forwarded-For": "10.20.30.40"}
+    ip_guest = {"X-Forwarded-For": "50.60.70.80"}
+
+    # 1. Owner registers & creates a password-protected shared folder + quiz
+    owner = client.post("/api/auth/register", json={"display_name": "Chủ Sở Hữu"}, headers=ip_owner).json()
+    assert owner["user"]["role"] == "owner"
+    assert not owner["device_token"].startswith("gst_")
+    h_owner = {"X-Device-Token": owner["device_token"], **ip_owner}
+
+    folder = client.post("/api/folders", json={"name": "Thư mục Thi Chung", "color": "#4F46E5"}, headers=h_owner).json()
+    bp = client.post(f"/api/blueprints/sample?folder_id={folder['id']}", headers=h_owner).json()
+    quiz = client.post(
+        "/api/quizzes/generate",
+        json={
+            "blueprint_id": bp["id"],
+            "folder_id": folder["id"],
+            "title": "Đề Thi Chia Sẻ",
+            "duration_minutes": 15,
+            "topics": bp["topics"],
+            "use_demo": True,
+        },
+        headers=h_owner,
+    ).json()
+
+    shared_folder = client.patch(
+        f"/api/folders/{folder['id']}",
+        json={"is_shared": True, "share_password": "lop12a"},
+        headers=h_owner,
+    ).json()
+    shared_quiz = client.patch(f"/api/quizzes/{quiz['id']}", json={"is_shared": True}, headers=h_owner).json()
+
+    # 2. Visitor registers via share link in Guest-Only mode
+    guest = client.post(
+        "/api/auth/register",
+        json={"display_name": "Khách Làm Bài", "guest_mode": True},
+        headers=ip_guest,
+    ).json()
+    assert guest["user"]["role"] == "guest"
+    assert guest["default_folder"] is None
+    assert guest["device_token"].startswith("gst_")
+    h_guest = {"X-Device-Token": guest["device_token"], **ip_guest}
+
+    # Guest identify returns role="guest"
+    ident = client.get("/api/auth/identify", headers=h_guest).json()
+    assert ident["authenticated"] is True
+    assert ident["user"]["role"] == "guest"
+
+    # 3. Guest is strictly BLOCKED (403) from all creator, upload, AI, folder, and clone endpoints
+    assert client.get("/api/workspace", headers=h_guest).status_code == 403
+    assert client.get("/api/folders", headers=h_guest).status_code == 403
+    assert client.post("/api/folders", json={"name": "Hack"}, headers=h_guest).status_code == 403
+    assert client.get("/api/quizzes", headers=h_guest).status_code == 403
+    assert client.post("/api/blueprints/sample", headers=h_guest).status_code == 403
+    assert (
+        client.post(
+            "/api/blueprints/analyze",
+            files=[("files", ("note.txt", b"Hello", "text/plain"))],
+            headers=h_guest,
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/quizzes/generate",
+            json={
+                "blueprint_id": bp["id"],
+                "folder_id": folder["id"],
+                "title": "Hack",
+                "duration_minutes": 10,
+                "topics": bp["topics"],
+                "use_demo": True,
+            },
+            headers=h_guest,
+        ).status_code
+        == 403
+    )
+    assert client.post("/api/settings/ai-key", json={"api_key": "fake-key"}, headers=h_guest).status_code == 403
+    assert client.post(f"/api/share/{shared_quiz['share_code']}/clone", headers=h_guest).status_code == 403
+
+    # 4. Guest CAN unlock the shared folder, take the exam, save progress, and submit!
+    unlocked = client.post(
+        f"/api/share/folder/{shared_folder['share_code']}/unlock",
+        json={"password": "lop12a"},
+    ).json()
+    h_guest_unlocked = {**h_guest, "X-Folder-Access-Token": unlocked["access_token"]}
+
+    # Cloning the shared folder is STILL blocked for guests!
+    assert client.post(f"/api/share/folder/{shared_folder['share_code']}/clone", headers=h_guest_unlocked).status_code == 403
+
+    # Opening quiz, starting attempt, saving progress, submitting, and reading result ALL work!
+    assert client.get(f"/api/quizzes/{quiz['id']}", headers=h_guest_unlocked).status_code == 200
+    att = client.post(
+        f"/api/quizzes/{quiz['id']}/attempts/start",
+        json={"mode": "exam"},
+        headers=h_guest_unlocked,
+    ).json()
+    q0 = quiz["questions"][0]
+    save = client.patch(
+        f"/api/attempts/{att['id']}/progress",
+        json={"answers": {q0["id"]: q0["correct_index"]}, "flagged": []},
+        headers=h_guest_unlocked,
+    )
+    assert save.status_code == 200
+    sub = client.post(
+        f"/api/attempts/{att['id']}/submit",
+        json={"answers": {q0["id"]: q0["correct_index"]}, "flagged": []},
+        headers=h_guest_unlocked,
+    )
+    assert sub.status_code == 200
+    assert sub.json()["attempt"]["score_correct"] == 1
+    assert client.get(f"/api/attempts/{att['id']}/result", headers=h_guest_unlocked).status_code == 200
+
+    # 5. Enable OWNER_ACCESS_CODE -> locks root app creation & hides owner profile from IP auto-resume
+    monkeypatch.setenv("OWNER_ACCESS_CODE", "admin-bi-mat-2026")
+    get_settings.cache_clear()
+    try:
+        ident_locked = client.get("/api/auth/identify", headers=ip_owner).json()
+        assert ident_locked["owner_lock_enabled"] is True
+        # Owner profile must NOT leak into IP resume suggestions when OWNER_ACCESS_CODE is active
+        assert all(p["id"] != owner["user"]["id"] for p in ident_locked["ip_matched_users"])
+        # Direct resume-by-ip on owner account must be rejected
+        assert (
+            client.post("/api/auth/resume-by-ip", json={"user_id": owner["user"]["id"]}, headers=ip_owner).status_code
+            == 403
+        )
+
+        # Registering as owner without or with wrong code -> 403
+        assert (
+            client.post("/api/auth/register", json={"display_name": "Kẻ Lạ"}, headers=ip_guest).status_code == 403
+        )
+        assert (
+            client.post(
+                "/api/auth/register",
+                json={"display_name": "Kẻ Lạ", "owner_access_code": "sai-ma"},
+                headers=ip_guest,
+            ).status_code
+            == 403
+        )
+
+        # Registering as GUEST still succeeds without owner code (for share links!)
+        guest2 = client.post(
+            "/api/auth/register",
+            json={"display_name": "Học Sinh 2", "guest_mode": True},
+            headers=ip_guest,
+        )
+        assert guest2.status_code == 200
+        assert guest2.json()["user"]["role"] == "guest"
+
+        # Registering as owner with the exact OWNER_ACCESS_CODE succeeds!
+        owner2 = client.post(
+            "/api/auth/register",
+            json={"display_name": "Quản Trị 2", "owner_access_code": "admin-bi-mat-2026"},
+            headers=ip_guest,
+        )
+        assert owner2.status_code == 200
+        assert owner2.json()["user"]["role"] == "owner"
+        assert (
+            client.get("/api/workspace", headers={"X-Device-Token": owner2.json()["device_token"]}).status_code == 200
+        )
+    finally:
+        monkeypatch.delenv("OWNER_ACCESS_CODE", raising=False)
+        get_settings.cache_clear()
+
+
+
 
 

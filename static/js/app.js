@@ -1,6 +1,6 @@
-import { api, getStoredToken, setFolderAccessToken, setStoredToken } from "./api.js?v=8";
-import { icon } from "./icons.js?v=8";
-import { escapeHtml, renderRichText } from "./markdown.js?v=8";
+import { api, getStoredToken, setFolderAccessToken, setStoredToken } from "./api.js?v=9";
+import { icon } from "./icons.js?v=9";
+import { escapeHtml, renderRichText } from "./markdown.js?v=9";
 
 const FOLDER_COLORS = [
   "#7C3AED",
@@ -217,7 +217,16 @@ function setHash(hash) {
   }
 }
 
+function isGuest() {
+  return Boolean(state.user && state.user.role === "guest");
+}
+
 async function refreshWorkspaceData() {
+  if (isGuest()) {
+    state.folders = [];
+    state.quizzes = [];
+    return;
+  }
   const { folders, quizzes } = await api.getWorkspace();
   state.folders = folders;
   state.quizzes = quizzes;
@@ -257,18 +266,6 @@ async function restoreFromRoute() {
       await openSharedFolderView(param);
       return;
     }
-    if (route === "create") {
-      state.view = "create";
-      render();
-      return;
-    }
-    if (route === "blueprint" && param) {
-      const bp = await api.getBlueprint(param);
-      loadBlueprintIntoEditor(bp);
-      state.view = "blueprint";
-      render();
-      return;
-    }
     if (route === "quiz" && param) {
       await openQuizDetail(param);
       return;
@@ -281,11 +278,34 @@ async function restoreFromRoute() {
       await openAttemptResult(param);
       return;
     }
+    if (isGuest()) {
+      state.view = "guest-locked";
+      render();
+      return;
+    }
+    if (route === "create") {
+      state.view = "create";
+      render();
+      return;
+    }
+    if (route === "blueprint" && param) {
+      const bp = await api.getBlueprint(param);
+      loadBlueprintIntoEditor(bp);
+      state.view = "blueprint";
+      render();
+      return;
+    }
     if (route === "folder" && param) {
       state.selectedFolderId = state.folders.some((f) => f.id === param) ? param : "";
     }
   } catch (err) {
     showToast(`Không khôi phục được phiên trước: ${err.message}`, "error");
+  }
+
+  if (isGuest()) {
+    state.view = "guest-locked";
+    render();
+    return;
   }
 
   state.view = "dashboard";
@@ -479,6 +499,43 @@ function render() {
     return;
   }
 
+  if (isGuest()) {
+    let guestMain = "";
+    if (state.view === "shared-folder") guestMain = renderSharedFolderView();
+    else if (state.view === "quiz") guestMain = renderQuizLaunchpad();
+    else if (state.view === "exam") guestMain = renderExamPlayer();
+    else if (state.view === "result") guestMain = renderResultView();
+    else guestMain = renderGuestLockedView();
+
+    appEl.innerHTML = `
+      <div class="main-panel">
+        <header class="topbar">
+          <div class="topbar-left">
+            <span class="sidebar-brand" style="cursor:default;">
+              <span class="sidebar-brand-mark">${icon("sparkles", 18)}</span>
+              <span>QuizCloud AI</span>
+            </span>
+            <span class="badge badge-info">${icon("bookOpen", 13)} Chế độ Làm bài</span>
+          </div>
+          <div class="topbar-right">
+            <span class="badge badge-neutral">${icon("user", 13)} ${escapeHtml(state.user.display_name)}</span>
+            <button class="btn btn-ghost btn-icon" data-action="toggle-theme" title="Chuyển chế độ Sáng / Tối" aria-label="Chuyển chế độ Sáng Tối">
+              ${icon(state.theme === "dark" ? "sun" : "moon", 18)}
+            </button>
+            <button class="btn btn-ghost btn-sm" data-action="switch-profile" title="Đổi tên hoặc đăng xuất">
+              ${icon("logout", 15)} Đổi tài khoản
+            </button>
+          </div>
+        </header>
+        <main class="content-wrap">
+          ${guestMain}
+        </main>
+      </div>
+    `;
+    bindWorkspaceEvents();
+    return;
+  }
+
   const sidebarHtml = renderSidebar();
   const topbarHtml = renderTopbar();
   let mainHtml = "";
@@ -507,13 +564,35 @@ function render() {
   bindWorkspaceEvents();
 }
 
+function renderGuestLockedView() {
+  return `
+    <div class="card card-padded col" style="max-width:520px;margin:36px auto;text-align:center;align-items:center;gap:14px;">
+      <div class="empty-icon">${icon("lock", 26)}</div>
+      <h1 style="margin:0;font-size:1.3rem;">Chế độ Khách chỉ hỗ trợ làm bài qua link chia sẻ</h1>
+      <p class="muted text-sm" style="margin:0;">
+        Tài khoản của bạn được tạo qua link bài thi được chia sẻ nên chỉ có thể làm bài trực tiếp trong thư mục hoặc bộ đề được gửi (không sử dụng chức năng tạo đề).
+      </p>
+      <div class="row" style="justify-content:center;flex-wrap:wrap;margin-top:6px;">
+        ${
+          state.sharedFolderCode
+            ? `<button class="btn btn-primary" data-action="back-shared-folder">${icon("arrowLeft", 16)} Quay lại thư mục được chia sẻ</button>`
+            : ""
+        }
+        <button class="btn btn-secondary" data-action="switch-profile">${icon("key", 16)} Đăng nhập Quản trị (dành cho chủ web)</button>
+      </div>
+    </div>
+  `;
+}
+
 // ============================================================================
 // View 0: Onboarding / Hybrid IP + Token + Recovery Code
 // ============================================================================
 
 function renderOnboarding() {
   const info = state.identify || {};
-  const matched = info.ip_matched_users || [];
+  const isShareVisit = Boolean(state.sharedCode || state.sharedFolderCode);
+  const ownerLocked = Boolean(info.owner_lock_enabled);
+  const matched = (info.ip_matched_users || []).filter((u) => (isShareVisit ? u.role === "guest" : true));
 
   const sharedBanner = state.sharedQuizPreview
     ? `
@@ -592,7 +671,7 @@ function renderOnboarding() {
 
         <div class="onboarding-tabs" role="tablist">
           <button class="onboarding-tab ${state.onboardingTab === "new" ? "active" : ""}" data-action="ob-tab" data-tab="new" role="tab">
-            Vào bằng tên mới
+            ${isShareVisit ? "Nhập tên để làm bài" : "Vào bằng tên mới"}
           </button>
           <button class="onboarding-tab ${state.onboardingTab === "recover" ? "active" : ""}" data-action="ob-tab" data-tab="recover" role="tab">
             Khôi phục bằng Mã cá nhân
@@ -615,11 +694,34 @@ function renderOnboarding() {
                   autofocus
                 />
                 <span class="text-xs muted">
-                  Hệ thống tự động ghi nhớ hồ sơ theo trình duyệt &amp; IP mạng của bạn, đồng thời cấp Mã cá nhân ngắn để bạn lấy lại thư mục khi đổi mạng hoặc đổi máy.
+                  ${
+                    isShareVisit
+                      ? "Tên của bạn dùng để lưu riêng kết quả và tiến độ làm bài trên link được chia sẻ này."
+                      : "Hệ thống tự động ghi nhớ hồ sơ theo trình duyệt & IP mạng của bạn, đồng thời cấp Mã cá nhân ngắn để khôi phục khi đổi máy."
+                  }
                 </span>
               </div>
+              ${
+                !isShareVisit && ownerLocked
+                  ? `
+                  <div class="field">
+                    <label for="owner-code-input">Mã Quản trị (dành cho chủ web)</label>
+                    <input
+                      id="owner-code-input"
+                      class="input"
+                      type="password"
+                      placeholder="Nhập mã quản trị..."
+                      required
+                    />
+                    <span class="text-xs muted">
+                      Web đang bật chế độ riêng tư của chủ sở hữu. Nếu bạn là người làm bài, hãy mở trực tiếp đường link <code>/f/...</code> hoặc <code>/s/...</code> được gửi.
+                    </span>
+                  </div>
+                `
+                  : ""
+              }
               <button type="submit" class="btn btn-primary btn-lg w-full" id="register-submit-btn">
-                Bắt đầu ngay ${icon("arrowRight", 18)}
+                ${isShareVisit ? "Vào làm bài ngay" : "Bắt đầu ngay"} ${icon("arrowRight", 18)}
               </button>
             </form>
           `
@@ -691,16 +793,25 @@ function renderOnboarding() {
   document.getElementById("register-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const input = document.getElementById("display-name-input");
+    const ownerCodeInput = document.getElementById("owner-code-input");
     const btn = document.getElementById("register-submit-btn");
     const name = input.value.trim();
     if (!name) return;
     btn.disabled = true;
     try {
-      const res = await api.register(name);
+      const res = await api.register(name, {
+        guestMode: isShareVisit,
+        ownerAccessCode: ownerCodeInput ? ownerCodeInput.value.trim() : "",
+      });
       setStoredToken(res.device_token);
       state.user = res.user;
       await refreshWorkspaceData();
-      showToast(`Xin chào ${res.user.display_name}! Mã cá nhân của bạn là ${res.user.recovery_code}`, "success");
+      showToast(
+        res.user.role === "guest"
+          ? `Xin chào ${res.user.display_name}! Bạn đã sẵn sàng làm bài.`
+          : `Xin chào ${res.user.display_name}! Mã cá nhân của bạn là ${res.user.recovery_code}`,
+        "success"
+      );
       await restoreFromRoute();
     } catch (err) {
       showToast(err.message, "error");
@@ -1437,12 +1548,18 @@ function renderQuizLaunchpad() {
 
   return `
     <div class="row-between">
-      <button class="btn btn-ghost btn-sm" data-action="go-home">${icon("arrowLeft", 16)} Về thư mục</button>
+      ${
+        isGuest()
+          ? state.sharedFolderCode
+            ? `<button class="btn btn-ghost btn-sm" data-action="back-shared-folder">${icon("arrowLeft", 16)} Về danh sách đề được chia sẻ</button>`
+            : `<span></span>`
+          : `<button class="btn btn-ghost btn-sm" data-action="go-home">${icon("arrowLeft", 16)} Về thư mục</button>`
+      }
       <div class="row">
         ${
-          isOwner
+          isOwner && !isGuest()
             ? `<button class="btn btn-secondary btn-sm" data-action="share-quiz" data-id="${escapeHtml(q.id)}">${icon("share", 15)} ${q.is_shared ? "Quản lý chia sẻ" : "Chia sẻ link"}</button>`
-            : q.share_code
+            : !isGuest() && q.share_code
             ? `<button class="btn btn-secondary btn-sm" data-action="clone-shared" data-code="${escapeHtml(q.share_code)}">${icon("folderPlus", 15)} Lưu bản sao vào thư mục tôi</button>`
             : ""
         }
@@ -1822,7 +1939,13 @@ function renderResultView() {
       <button class="btn btn-ghost btn-sm" data-action="open-quiz" data-id="${escapeHtml(quiz.id)}">
         ${icon("arrowLeft", 16)} Về trang bộ đề
       </button>
-      <button class="btn btn-ghost btn-sm" data-action="go-home">Về thư mục</button>
+      ${
+        isGuest()
+          ? state.sharedFolderCode
+            ? `<button class="btn btn-ghost btn-sm" data-action="back-shared-folder">Về danh sách đề được chia sẻ</button>`
+            : ""
+          : `<button class="btn btn-ghost btn-sm" data-action="go-home">Về thư mục</button>`
+      }
     </div>
 
     <div class="card result-hero">
@@ -1966,9 +2089,11 @@ function renderSharedFolderView() {
 
   if (sf.locked) {
     return `
-      <div class="row-between">
-        <button class="btn btn-ghost btn-sm" data-action="go-home">${icon("arrowLeft", 16)} Về thư mục của tôi</button>
-      </div>
+      ${
+        isGuest()
+          ? ""
+          : `<div class="row-between"><button class="btn btn-ghost btn-sm" data-action="go-home">${icon("arrowLeft", 16)} Về thư mục của tôi</button></div>`
+      }
       <div class="card card-padded col" style="max-width:480px;margin:24px auto;gap:16px;">
         <div class="row" style="gap:12px;">
           <div class="empty-icon" style="width:48px;height:48px;">${icon("lock", 24)}</div>
@@ -1997,12 +2122,18 @@ function renderSharedFolderView() {
   }
 
   return `
-    <div class="row-between">
-      <button class="btn btn-ghost btn-sm" data-action="go-home">${icon("arrowLeft", 16)} Về thư mục của tôi</button>
-      <button class="btn btn-primary btn-sm" data-action="clone-shared-folder" data-code="${escapeHtml(sf.share_code)}">
-        ${icon("folderPlus", 16)} Lưu toàn bộ thư mục về máy tôi
-      </button>
-    </div>
+    ${
+      isGuest()
+        ? ""
+        : `
+        <div class="row-between">
+          <button class="btn btn-ghost btn-sm" data-action="go-home">${icon("arrowLeft", 16)} Về thư mục của tôi</button>
+          <button class="btn btn-primary btn-sm" data-action="clone-shared-folder" data-code="${escapeHtml(sf.share_code)}">
+            ${icon("folderPlus", 16)} Lưu toàn bộ thư mục về máy tôi
+          </button>
+        </div>
+      `
+    }
 
     <div class="page-header">
       <div>
@@ -2602,6 +2733,12 @@ function bindWorkspaceEvents() {
   appEl.querySelector('[data-action="toggle-theme"]')?.addEventListener("click", toggleTheme);
   appEl.querySelectorAll('[data-action="open-ai-key-modal"]').forEach((b) =>
     b.addEventListener("click", () => openAiKeyModal())
+  );
+
+  appEl.querySelectorAll('[data-action="back-shared-folder"]').forEach((b) =>
+    b.addEventListener("click", () => {
+      if (state.sharedFolderCode) openSharedFolderView(state.sharedFolderCode);
+    })
   );
 
   appEl.querySelectorAll('[data-action="go-home"]').forEach((b) =>

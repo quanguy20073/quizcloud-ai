@@ -16,6 +16,7 @@ class UserPublic(BaseModel):
     id: str
     display_name: str
     recovery_code: str
+    role: Literal["owner", "guest"] = "owner"
     last_ip: str = ""
     created_at: str
     updated_at: str
@@ -25,6 +26,7 @@ class IpMatchedProfile(BaseModel):
     id: str
     display_name: str
     recovery_code_hint: str
+    role: Literal["owner", "guest"] = "owner"
     updated_at: str
 
 
@@ -36,11 +38,14 @@ class IdentifyResponse(BaseModel):
     storage_mode: Literal["supabase", "sqlite"]
     ai_configured: bool
     allow_demo_mode: bool
+    owner_lock_enabled: bool = False
     gemini_model: str
 
 
 class RegisterRequest(BaseModel):
     display_name: str = Field(..., min_length=1, max_length=60)
+    guest_mode: bool = False
+    owner_access_code: str = Field(default="", max_length=120)
 
     @field_validator("display_name")
     @classmethod

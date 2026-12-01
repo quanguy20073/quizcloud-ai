@@ -26,7 +26,16 @@ class Settings(BaseSettings):
 
     max_upload_mb: int = 25
     allow_demo_mode: bool = True
+    owner_access_code: str = ""
     local_db_path: str = str(BASE_DIR / ".data" / "quizcloud.db")
+
+    @property
+    def is_owner_locked(self) -> bool:
+        return bool(self.effective_owner_access_code)
+
+    @property
+    def effective_owner_access_code(self) -> str:
+        return os.environ.get("OWNER_ACCESS_CODE", "").strip() or self.owner_access_code.strip()
 
     @property
     def is_cloud_db(self) -> bool:

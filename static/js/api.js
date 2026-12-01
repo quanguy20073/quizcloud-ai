@@ -89,10 +89,14 @@ async function request(path, options = {}) {
 
 export const api = {
   identify: () => request("/api/auth/identify"),
-  register: (displayName) =>
+  register: (displayName, opts = {}) =>
     request("/api/auth/register", {
       method: "POST",
-      body: JSON.stringify({ display_name: displayName }),
+      body: JSON.stringify({
+        display_name: displayName,
+        guest_mode: Boolean(opts.guestMode),
+        owner_access_code: opts.ownerAccessCode || "",
+      }),
     }),
   resumeByIp: (userId) =>
     request("/api/auth/resume-by-ip", {

@@ -50,8 +50,21 @@ def mask_recovery_code(code: str) -> str:
     return f"{code[:2]}****"
 
 
-def generate_device_token() -> str:
-    return secrets.token_urlsafe(32)
+def generate_device_token(is_guest: bool = False) -> str:
+    tok = secrets.token_urlsafe(30 if is_guest else 32)
+    return f"gst_{tok}" if is_guest else tok
+
+
+def is_guest_token(device_token: str) -> bool:
+    return bool(device_token and device_token.startswith("gst_"))
+
+
+def verify_owner_code(provided: str, expected: str) -> bool:
+    if not expected:
+        return True
+    if not provided:
+        return False
+    return hmac.compare_digest(provided.strip(), expected.strip())
 
 
 def generate_share_code() -> str:

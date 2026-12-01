@@ -21,3 +21,5 @@ services:
         value: "25"
       - key: ALLOW_DEMO_MODE
         value: "true"
+      - key: OWNER_ACCESS_CODE
+        sync: false

@@ -30,9 +30,11 @@ from app.ip_utils import (
     generate_share_code,
     get_client_ip,
     hash_share_password,
+    is_guest_token,
     make_folder_access_token,
     mask_recovery_code,
     verify_folder_access_token,
+    verify_owner_code,
     verify_share_password,
 )
 from app.models import (
@@ -107,11 +109,16 @@ _UPLOAD_PARSE_SEMAPHORE = asyncio.Semaphore(2)
 # Helpers & Dependencies
 # ==============================================================================
 
+def _user_role(row: Dict[str, Any]) -> str:
+    return "guest" if is_guest_token(row.get("device_token", "")) else "owner"
+
+
 def _to_user_public(row: Dict[str, Any]) -> UserPublic:
     return UserPublic(
         id=row["id"],
         display_name=row["display_name"],
         recovery_code=row["recovery_code"],
+        role=_user_role(row),
         last_ip=row.get("last_ip", ""),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
@@ -316,6 +323,15 @@ def get_current_user(
     return user
 
 
+def get_owner_user(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    if _user_role(user) == "guest":
+        raise HTTPException(
+            status_code=403,
+            detail="Chế độ Khách chỉ cho phép làm bài trong thư mục/bộ đề được chia sẻ, không sử dụng được chức năng tạo đề.",
+        )
+    return user
+
+
 # ==============================================================================
 # Health & System Status
 # ==============================================================================
@@ -328,6 +344,7 @@ def health_check() -> Dict[str, Any]:
         "status": "ok",
         "storage_mode": storage.mode,
         "ai_configured": settings.is_ai_configured,
+        "owner_lock_enabled": settings.is_owner_locked,
         "gemini_model": settings.gemini_model,
     }
 
@@ -335,7 +352,7 @@ def health_check() -> Dict[str, Any]:
 @app.post("/api/settings/ai-key")
 def save_ai_key(
     body: SaveAiKeyRequest,
-    user: Dict[str, Any] = Depends(get_current_user),
+    user: Dict[str, Any] = Depends(get_owner_user),
 ) -> Dict[str, Any]:
     key = body.api_key.strip()
     if len(key) < 15:
@@ -374,15 +391,20 @@ def identify_user(
                 storage_mode=storage.mode,
                 ai_configured=settings.is_ai_configured,
                 allow_demo_mode=settings.allow_demo_mode,
+                owner_lock_enabled=settings.is_owner_locked,
                 gemini_model=settings.gemini_model,
             )
 
     matched_rows = storage.find_users_by_ip(client_ip)
+    # When OWNER_ACCESS_CODE is enabled, never expose owner accounts for 1-click IP resume on shared Wi-Fi
+    if settings.is_owner_locked:
+        matched_rows = [r for r in matched_rows if _user_role(r) == "guest"]
     matched = [
         IpMatchedProfile(
             id=r["id"],
             display_name=r["display_name"],
             recovery_code_hint=mask_recovery_code(r["recovery_code"]),
+            role=_user_role(r),
             updated_at=r["updated_at"],
         )
         for r in matched_rows
@@ -395,22 +417,34 @@ def identify_user(
         storage_mode=storage.mode,
         ai_configured=settings.is_ai_configured,
         allow_demo_mode=settings.allow_demo_mode,
+        owner_lock_enabled=settings.is_owner_locked,
         gemini_model=settings.gemini_model,
     )
 
 
 @app.post("/api/auth/register")
 def register_user(body: RegisterRequest, request: Request) -> Dict[str, Any]:
-    storage = get_storage()
+    settings = get_settings()
+    storage = get_storage(settings)
     client_ip = get_client_ip(request)
-    token = generate_device_token()
+
+    is_guest = bool(body.guest_mode)
+    if not is_guest and settings.is_owner_locked:
+        if not verify_owner_code(body.owner_access_code, settings.effective_owner_access_code):
+            raise HTTPException(
+                status_code=403,
+                detail="Mã Quản trị không đúng. Chỉ chủ web mới được tạo tài khoản dùng app — người làm bài hãy mở trực tiếp link chia sẻ được gửi.",
+            )
+
+    token = generate_device_token(is_guest=is_guest)
 
     # Ensure unique personal recovery code
-    recovery_code = generate_recovery_code(body.display_name)
+    code_seed = "KHACH" if is_guest else body.display_name
+    recovery_code = generate_recovery_code(code_seed)
     for _ in range(10):
         if not storage.get_user_by_recovery_code(recovery_code):
             break
-        recovery_code = generate_recovery_code(body.display_name)
+        recovery_code = generate_recovery_code(code_seed)
 
     user = storage.create_user(
         display_name=body.display_name,
@@ -418,8 +452,7 @@ def register_user(body: RegisterRequest, request: Request) -> Dict[str, Any]:
         device_token=token,
         last_ip=client_ip,
     )
-    # Create a starter private folder for every new user
-    default_folder = storage.create_folder(user["id"], "Thư mục mặc định", "#7C3AED")
+    default_folder = None if is_guest else storage.create_folder(user["id"], "Thư mục mặc định", "#7C3AED")
     return {
         "user": _to_user_public(user).model_dump(),
         "device_token": token,
@@ -429,13 +462,19 @@ def register_user(body: RegisterRequest, request: Request) -> Dict[str, Any]:
 
 @app.post("/api/auth/resume-by-ip")
 def resume_by_ip(body: ResumeByIpRequest, request: Request) -> Dict[str, Any]:
-    storage = get_storage()
+    settings = get_settings()
+    storage = get_storage(settings)
     client_ip = get_client_ip(request)
     user = storage.get_user_by_id(body.user_id)
     if not user or user.get("last_ip") != client_ip:
         raise HTTPException(
             status_code=403,
             detail="Không tìm thấy hồ sơ khớp với địa chỉ IP hiện tại. Hãy dùng Mã cá nhân để khôi phục.",
+        )
+    if settings.is_owner_locked and _user_role(user) == "owner":
+        raise HTTPException(
+            status_code=403,
+            detail="Hồ sơ Quản trị đã bật khóa bảo vệ. Vui lòng dùng Mã cá nhân để khôi phục.",
         )
     updated = storage.update_user(user["id"], {"last_ip": client_ip}) or user
     return {
@@ -475,7 +514,7 @@ def update_profile(body: UpdateProfileRequest, user: Dict[str, Any] = Depends(ge
 # ==============================================================================
 
 @app.get("/api/folders", response_model=List[FolderOut])
-def list_folders(user: Dict[str, Any] = Depends(get_current_user)) -> List[FolderOut]:
+def list_folders(user: Dict[str, Any] = Depends(get_owner_user)) -> List[FolderOut]:
     storage = get_storage()
     folders = storage.list_folders(user["id"])
     if not folders:
@@ -489,7 +528,7 @@ def list_folders(user: Dict[str, Any] = Depends(get_current_user)) -> List[Folde
 
 
 @app.post("/api/folders", response_model=FolderOut)
-def create_folder(body: FolderCreate, user: Dict[str, Any] = Depends(get_current_user)) -> FolderOut:
+def create_folder(body: FolderCreate, user: Dict[str, Any] = Depends(get_owner_user)) -> FolderOut:
     storage = get_storage()
     folder = storage.create_folder(user["id"], body.name, body.color)
     return _to_folder_out(folder, 0)
@@ -499,7 +538,7 @@ def create_folder(body: FolderCreate, user: Dict[str, Any] = Depends(get_current
 def update_folder(
     folder_id: str,
     body: FolderUpdate,
-    user: Dict[str, Any] = Depends(get_current_user),
+    user: Dict[str, Any] = Depends(get_owner_user),
 ) -> FolderOut:
     storage = get_storage()
     existing = storage.get_folder(folder_id)
@@ -540,7 +579,7 @@ def update_folder(
 
 
 @app.delete("/api/folders/{folder_id}")
-def delete_folder(folder_id: str, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+def delete_folder(folder_id: str, user: Dict[str, Any] = Depends(get_owner_user)) -> Dict[str, Any]:
     storage = get_storage()
     folders = storage.list_folders(user["id"])
     if len(folders) <= 1:
@@ -584,7 +623,7 @@ async def analyze_documents(
     files: List[UploadFile] = File(...),
     folder_id: Optional[str] = Form(default=None),
     use_demo: bool = Form(default=False),
-    user: Dict[str, Any] = Depends(get_current_user),
+    user: Dict[str, Any] = Depends(get_owner_user),
 ) -> BlueprintOut:
     settings = get_settings()
     storage = get_storage(settings)
@@ -645,7 +684,7 @@ async def analyze_documents(
 @app.post("/api/blueprints/sample", response_model=BlueprintOut)
 def create_sample_blueprint(
     folder_id: Optional[str] = None,
-    user: Dict[str, Any] = Depends(get_current_user),
+    user: Dict[str, Any] = Depends(get_owner_user),
 ) -> BlueprintOut:
     storage = get_storage()
     result = demo_analyze_sample()
@@ -667,7 +706,7 @@ def create_sample_blueprint(
 
 
 @app.get("/api/blueprints/{blueprint_id}", response_model=BlueprintOut)
-def get_blueprint(blueprint_id: str, user: Dict[str, Any] = Depends(get_current_user)) -> BlueprintOut:
+def get_blueprint(blueprint_id: str, user: Dict[str, Any] = Depends(get_owner_user)) -> BlueprintOut:
     storage = get_storage()
     bp = storage.get_blueprint(blueprint_id)
     if not bp or bp["user_id"] != user["id"]:
@@ -682,7 +721,7 @@ def get_blueprint(blueprint_id: str, user: Dict[str, Any] = Depends(get_current_
 @app.post("/api/quizzes/generate-batch", response_model=BatchGenerateResponse)
 def generate_batch_quizzes(
     body: GenerateQuizRequest,
-    user: Dict[str, Any] = Depends(get_current_user),
+    user: Dict[str, Any] = Depends(get_owner_user),
 ) -> BatchGenerateResponse:
     settings = get_settings()
     storage = get_storage(settings)
@@ -798,7 +837,7 @@ def generate_batch_quizzes(
 @app.post("/api/quizzes/generate", response_model=QuizDetail)
 def generate_quiz(
     body: GenerateQuizRequest,
-    user: Dict[str, Any] = Depends(get_current_user),
+    user: Dict[str, Any] = Depends(get_owner_user),
 ) -> QuizDetail:
     settings = get_settings()
     storage = get_storage(settings)
@@ -876,7 +915,7 @@ def generate_quiz(
 # ==============================================================================
 
 @app.get("/api/workspace")
-async def get_workspace_bundle(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+async def get_workspace_bundle(user: Dict[str, Any] = Depends(get_owner_user)) -> Dict[str, Any]:
     """Single-roundtrip parallel fetch of folders + quiz summaries for fast Dashboard loads."""
     storage = get_storage()
     folders, quizzes, attempts = await asyncio.gather(
@@ -929,7 +968,7 @@ async def get_workspace_bundle(user: Dict[str, Any] = Depends(get_current_user))
 @app.get("/api/quizzes", response_model=List[QuizSummary])
 def list_quizzes(
     folder_id: Optional[str] = None,
-    user: Dict[str, Any] = Depends(get_current_user),
+    user: Dict[str, Any] = Depends(get_owner_user),
 ) -> List[QuizSummary]:
     storage = get_storage()
     quizzes = storage.list_quizzes(user["id"], folder_id=folder_id)
@@ -986,7 +1025,7 @@ def get_quiz(
 def update_quiz(
     quiz_id: str,
     body: QuizUpdateRequest,
-    user: Dict[str, Any] = Depends(get_current_user),
+    user: Dict[str, Any] = Depends(get_owner_user),
 ) -> QuizDetail:
     storage = get_storage()
     quiz = storage.get_quiz(quiz_id)
@@ -1020,7 +1059,7 @@ def update_quiz(
 
 
 @app.delete("/api/quizzes/{quiz_id}")
-def delete_quiz(quiz_id: str, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+def delete_quiz(quiz_id: str, user: Dict[str, Any] = Depends(get_owner_user)) -> Dict[str, Any]:
     storage = get_storage()
     ok = storage.delete_quiz(quiz_id, user["id"])
     if not ok:
@@ -1060,7 +1099,7 @@ def unlock_shared_folder(share_code: str, body: UnlockFolderRequest) -> SharedFo
 @app.post("/api/share/folder/{share_code}/clone", response_model=FolderOut)
 def clone_shared_folder(
     share_code: str,
-    user: Dict[str, Any] = Depends(get_current_user),
+    user: Dict[str, Any] = Depends(get_owner_user),
     x_folder_access_token: Optional[str] = Header(default=None, alias="X-Folder-Access-Token"),
 ) -> FolderOut:
     storage = get_storage()
@@ -1113,7 +1152,7 @@ def get_shared_quiz(share_code: str) -> QuizDetail:
 def clone_shared_quiz(
     share_code: str,
     folder_id: Optional[str] = None,
-    user: Dict[str, Any] = Depends(get_current_user),
+    user: Dict[str, Any] = Depends(get_owner_user),
 ) -> QuizDetail:
     storage = get_storage()
     source = storage.get_quiz_by_share_code(share_code)
