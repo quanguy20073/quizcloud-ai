@@ -18,7 +18,8 @@ class Settings(BaseSettings):
     )
 
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-4-hydrogen"
+    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_vision_model: str = "gemini-4-hydrogen"
 
     supabase_url: str = ""
     supabase_service_role_key: str = ""

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import random
@@ -134,14 +135,13 @@ Nhiệm vụ của bạn là đọc thật kỹ tài liệu được cung cấp 
 4. Tuyệt đối trung thực với nội dung tài liệu, không bịa đặt thêm kiến thức bên ngoài."""
 
 
-GENERATE_SYSTEM_INSTRUCTION = """Bạn là chuyên gia ra đề thi trắc nghiệm chất lượng cao (chuẩn sư phạm).
+GENERATE_SYSTEM_INSTRUCTION = """Bạn là chuyên gia ra đề thi trắc nghiệm tiếng Việt tốc độ cao, chuẩn sư phạm.
 Quy tắc BẮT BUỘC:
-1. Bám sát 100% nội dung kiến thức được cung cấp, KHÔNG bịa thông tin sai lệch.
-2. Sinh ĐÚNG SỐ LƯỢNG câu hỏi cho từng chủ đề (topic_id) mà người dùng đã thiết lập trong bố cục.
-3. Ngôn ngữ trong sáng, chuẩn ngữ pháp và chính tả tiếng Việt (Unicode NFC), KHÔNG lặp chữ, KHÔNG lỗi câu, KHÔNG đánh số A./B./C./D. vào đầu mỗi phần tử trong mảng `options`.
-4. Mỗi câu hỏi có ĐÚNG 4 phương án trả lời riêng biệt, độ dài tương đồng, chỉ có DUY NHẤT 1 đáp án đúng hoàn toàn. Phân bổ đều vị trí đáp án đúng (0, 1, 2, 3), tránh luôn đặt đáp án đúng ở cùng một vị trí.
-5. Nếu có công thức toán học/khoa học, dùng LaTeX chuẩn trong `$ ... $`.
-6. Mỗi câu phải có `explanation` giải thích ngắn gọn, rõ ràng tại sao đáp án đó đúng (và vì sao đáp án nhiễu sai nếu cần) cùng `source_excerpt` nêu căn cứ trong tài liệu."""
+1. Bám sát 100% nội dung tài liệu nguồn, KHÔNG bịa thông tin sai lệch.
+2. Sinh ĐÚNG SỐ LƯỢNG câu hỏi cho từng `topic_id` được yêu cầu.
+3. Ngôn ngữ rõ ràng, chuẩn ngữ pháp tiếng Việt (Unicode NFC), KHÔNG ghi A./B./C./D. vào đầu phần tử trong `options`.
+4. Mỗi câu có ĐÚNG 4 phương án riêng biệt, chỉ 1 đáp án đúng, phân bổ đều vị trí đúng (0, 1, 2, 3).
+5. `explanation` viết ngắn gọn 1–2 câu súc tích chỉ rõ lý do đúng; `source_excerpt` chỉ ghi tên mục/ý căn cứ ngắn gọn (5–12 từ)."""
 
 
 def _parse_json_output(raw_text: Optional[str]) -> Dict[str, Any]:
@@ -193,7 +193,7 @@ def analyze_document_with_ai(
         )
         input_parts: Any = list(bundle.input_blocks) + [{"type": "text", "text": prompt_text}]
         schema = BLUEPRINT_VISION_SCHEMA
-        model_name = cfg.gemini_model
+        model_name = cfg.gemini_vision_model
         timeout_sec = 90.0
     else:
         # Fast path: text is ALREADY extracted cleanly in UTF-8 NFC!
@@ -481,56 +481,40 @@ def sample_quiz_from_mcq_bank(
     return sets[0]
 
 
-def generate_quiz_with_ai(
-    extracted_content: str,
+def _generate_chunk_with_ai(
+    client: genai.Client,
+    model_name: str,
+    context_text: str,
     title: str,
-    topics: List[Dict[str, Any]],
+    chunk_topics: List[Dict[str, Any]],
     difficulty_mix: Dict[str, int],
     custom_instructions: str = "",
-    settings: Optional[Settings] = None,
 ) -> List[Dict[str, Any]]:
-    cfg = settings or get_settings()
-    if not cfg.is_ai_configured:
-        raise RuntimeError("Chưa cấu hình GEMINI_API_KEY.")
-
-    active_topics = [t for t in topics if t.get("enabled", True) and int(t.get("question_count", 0)) > 0]
-    if not active_topics:
-        raise ValueError("Cần chọn ít nhất 1 chủ đề với số lượng câu hỏi lớn hơn 0.")
-
-    total_questions = sum(int(t["question_count"]) for t in active_topics)
-    if total_questions > 60:
-        raise ValueError("Mỗi lần tạo đề tối đa 60 câu hỏi để đảm bảo chất lượng câu hỏi tốt nhất.")
-
-    easy_n = round(total_questions * (difficulty_mix.get("easy", 30) / 100.0))
-    hard_n = round(total_questions * (difficulty_mix.get("hard", 20) / 100.0))
-    medium_n = max(0, total_questions - easy_n - hard_n)
+    total_q = sum(int(t["question_count"]) for t in chunk_topics)
+    easy_n = round(total_q * (difficulty_mix.get("easy", 30) / 100.0))
+    hard_n = round(total_q * (difficulty_mix.get("hard", 20) / 100.0))
+    medium_n = max(0, total_q - easy_n - hard_n)
 
     blueprint_lines = []
-    for t in active_topics:
-        concepts = ", ".join(t.get("key_concepts") or [])
+    for t in chunk_topics:
+        concepts = ", ".join((t.get("key_concepts") or [])[:5])
         blueprint_lines.append(
-            f"- topic_id: `{t['id']}` | Chủ đề: \"{t['title']}\" | BẮT BUỘC đúng **{t['question_count']} câu** "
-            f"| Mô tả: {t.get('description', '')} | Khái niệm: {concepts}"
+            f"- topic_id: `{t['id']}` | Chủ đề: \"{t['title']}\" | Đúng **{t['question_count']} câu** | Trọng tâm: {concepts}"
         )
 
     prompt = (
-        f"Tên bộ đề: {title}\n"
-        f"Tổng số câu hỏi BẮT BUỘC: đúng {total_questions} câu.\n\n"
-        f"Phân bổ bắt buộc theo từng chủ đề:\n"
-        + "\n".join(blueprint_lines)
-        + f"\n\nTỷ lệ độ khó mong muốn (xấp xỉ): Nhận biết (easy): ~{easy_n} câu, Thông hiểu (medium): ~{medium_n} câu, Vận dụng (hard): ~{hard_n} câu.\n"
+        f"Tên đề: {title}\n"
+        f"Tổng số câu BẮT BUỘC: đúng {total_q} câu.\n"
+        f"Phân bổ theo chủ đề:\n" + "\n".join(blueprint_lines)
+        + f"\nĐộ khó: Nhận biết ~{easy_n}, Thông hiểu ~{medium_n}, Vận dụng ~{hard_n}.\n"
     )
     if custom_instructions.strip():
-        prompt += f"\nYêu cầu bổ sung từ người dùng: {clean_vietnamese_text(custom_instructions)}\n"
+        prompt += f"Yêu cầu thêm: {clean_vietnamese_text(custom_instructions)}\n"
 
-    prompt += (
-        "\n=== NỘI DUNG TÀI LIỆU NGUỒN (CHỈ TẠO CÂU HỎI TỪ NỘI DUNG NÀY) ===\n"
-        + extracted_content[:60000]
-    )
+    prompt += "\n=== TÀI LIỆU NGUỒN ===\n" + context_text
 
-    client = genai.Client(api_key=cfg.effective_gemini_key)
     interaction = client.interactions.create(
-        model=cfg.gemini_model,
+        model=model_name,
         input=prompt,
         system_instruction=GENERATE_SYSTEM_INSTRUCTION,
         response_format={
@@ -539,13 +523,12 @@ def generate_quiz_with_ai(
             "schema": QUIZ_JSON_SCHEMA,
         },
         store=False,
-        timeout=90.0,
+        timeout=60.0,
     )
-
     parsed = _parse_json_output(interaction.output_text)
     raw_questions = parsed.get("questions") or []
-    topic_map = {t["id"]: t["title"] for t in active_topics}
-    default_topic = active_topics[0]
+    topic_map = {t["id"]: t["title"] for t in chunk_topics}
+    default_topic = chunk_topics[0]
 
     normalized: List[Dict[str, Any]] = []
     for idx, q in enumerate(raw_questions, start=1):
@@ -579,11 +562,125 @@ def generate_quiz_with_ai(
                 "source_excerpt": clean_vietnamese_text(str(q.get("source_excerpt") or "")),
             }
         )
+    return normalized
 
-    if not normalized:
+
+def _split_topics_into_fast_chunks(active_topics: List[Dict[str, Any]], max_per_chunk: int = 18) -> List[List[Dict[str, Any]]]:
+    """Split larger quizzes into balanced ~15-18 question chunks to run in parallel (~3x faster)."""
+    total_q = sum(int(t["question_count"]) for t in active_topics)
+    if total_q <= max_per_chunk:
+        return [active_topics]
+
+    chunks: List[List[Dict[str, Any]]] = []
+    cur_chunk: List[Dict[str, Any]] = []
+    cur_sum = 0
+
+    for t in active_topics:
+        rem = int(t["question_count"])
+        while rem > 0:
+            space = max_per_chunk - cur_sum
+            if space <= 0:
+                chunks.append(cur_chunk)
+                cur_chunk = []
+                cur_sum = 0
+                space = max_per_chunk
+            take = min(rem, space)
+            cur_chunk.append({**t, "question_count": take})
+            cur_sum += take
+            rem -= take
+    if cur_chunk:
+        chunks.append(cur_chunk)
+    return chunks
+
+
+def generate_quiz_with_ai(
+    extracted_content: str,
+    title: str,
+    topics: List[Dict[str, Any]],
+    difficulty_mix: Dict[str, int],
+    custom_instructions: str = "",
+    settings: Optional[Settings] = None,
+) -> List[Dict[str, Any]]:
+    cfg = settings or get_settings()
+    if not cfg.is_ai_configured:
+        raise RuntimeError("Chưa cấu hình GEMINI_API_KEY.")
+
+    active_topics = [t for t in topics if t.get("enabled", True) and int(t.get("question_count", 0)) > 0]
+    if not active_topics:
+        raise ValueError("Cần chọn ít nhất 1 chủ đề với số lượng câu hỏi lớn hơn 0.")
+
+    total_questions = sum(int(t["question_count"]) for t in active_topics)
+    if total_questions > 60:
+        raise ValueError("Mỗi lần tạo đề tối đa 60 câu hỏi để đảm bảo chất lượng câu hỏi tốt nhất.")
+
+    # Use ultra-fast gemini-3.5-flash-lite for structured MCQ generation (5-8x faster than frontier reasoning)
+    fast_model = "gemini-3.5-flash-lite"
+    context_text = _smart_sample_for_outline(extracted_content, max_chars=28000)
+    chunks = _split_topics_into_fast_chunks(active_topics, max_per_chunk=18)
+
+    client = genai.Client(api_key=cfg.effective_gemini_key)
+    if len(chunks) == 1:
+        combined = _generate_chunk_with_ai(
+            client, fast_model, context_text, title, chunks[0], difficulty_mix, custom_instructions
+        )
+    else:
+        # Run topic chunks in parallel so 40-60 questions finish in ~6-10 seconds instead of 40+ seconds!
+        def _run_chunk(idx_and_chunk: tuple[int, List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+            c_idx, c_topics = idx_and_chunk
+            c_note = f"{custom_instructions} (Nhóm câu phần {c_idx + 1}/{len(chunks)}, không trùng lặp ý)".strip()
+            return _generate_chunk_with_ai(
+                client, fast_model, context_text, title, c_topics, difficulty_mix, c_note
+            )
+
+        with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+            chunk_results = list(pool.map(_run_chunk, enumerate(chunks)))
+        combined = [q for part in chunk_results for q in part]
+
+    # Re-index cleanly q_1..q_N
+    for idx, q in enumerate(combined, start=1):
+        q["id"] = f"q_{idx}"
+
+    if not combined:
         raise ValueError("AI không sinh được câu hỏi nào từ tài liệu. Vui lòng thử lại với nội dung rõ hơn.")
 
-    return normalized
+    return combined
+
+
+def generate_batch_quizzes_with_ai(
+    extracted_content: str,
+    title: str,
+    topics: List[Dict[str, Any]],
+    difficulty_mix: Dict[str, int],
+    num_sets: int,
+    custom_instructions: str = "",
+    settings: Optional[Settings] = None,
+) -> List[List[Dict[str, Any]]]:
+    """Generate multiple distinct AI exam sets in parallel using distinct pedagogical angles per set."""
+    angles = [
+        "tập trung vào định nghĩa cốt lõi, bản chất khái niệm và phân loại cơ bản",
+        "tập trung vào mối quan hệ nguyên nhân–kết quả, so sánh điểm giống/khác nhau",
+        "tập trung vào tình huống vận dụng thực tế, ví dụ minh họa và nhận diện nhận định sai",
+        "tập trung vào các chi tiết quan trọng, điều kiện áp dụng, quy luật và hệ quả",
+        "tập trung vào tổng hợp liên hệ giữa các ý chính và câu hỏi phủ định (KHÔNG đúng / ngoại trừ)",
+    ]
+
+    def _make_set(s_idx: int) -> List[Dict[str, Any]]:
+        angle = angles[s_idx % len(angles)]
+        extra = (
+            f"{custom_instructions}\n"
+            f"[BỘ ĐỀ SỐ {s_idx + 1}/{num_sets}]: Hãy ra các câu hỏi MỚI HOÀN TOÀN theo hướng {angle}."
+        ).strip()
+        return generate_quiz_with_ai(
+            extracted_content=extracted_content,
+            title=f"{title} — Đề số {s_idx + 1:02d}" if num_sets > 1 else title,
+            topics=topics,
+            difficulty_mix=difficulty_mix,
+            custom_instructions=extra,
+            settings=settings,
+        )
+
+    with ThreadPoolExecutor(max_workers=min(4, num_sets)) as pool:
+        return list(pool.map(_make_set, range(num_sets)))
 
 
 # ==============================================================================

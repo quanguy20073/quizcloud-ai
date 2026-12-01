@@ -17,6 +17,7 @@ from app.ai_service import (
     build_blueprint_from_mcq_bank,
     demo_analyze_sample,
     demo_generate_quiz,
+    generate_batch_quizzes_with_ai,
     generate_quiz_with_ai,
     sample_batch_quizzes_from_mcq_bank,
     sample_quiz_from_mcq_bank,
@@ -624,25 +625,15 @@ def generate_batch_quizzes(
                     status_code=400,
                     detail="Với tài liệu giáo trình cần AI tự biên soạn mới, mỗi lần tạo tối đa 10 bộ đề để đảm bảo tốc độ và không trùng lặp.",
                 )
-            seen_stems: List[str] = []
-            for s_idx in range(num_sets):
-                extra = body.custom_instructions
-                if seen_stems:
-                    avoid_block = "\n".join(f"- {s[:110]}" for s in seen_stems[-60:])
-                    extra = (
-                        f"{extra}\n[QUAN TRỌNG — ĐỀ SỐ {s_idx + 1}/{num_sets}]: "
-                        f"TUYỆT ĐỐI KHÔNG lặp lại hoặc hỏi trùng ý với các câu đã tạo ở các đề trước:\n{avoid_block}"
-                    ).strip()
-                qs = generate_quiz_with_ai(
-                    extracted_content=bp["extracted_content"],
-                    title=f"{body.title} — Đề số {s_idx + 1:02d}" if num_sets > 1 else body.title,
-                    topics=topic_dicts,
-                    difficulty_mix=body.difficulty_mix.model_dump(),
-                    custom_instructions=extra,
-                    settings=settings,
-                )
-                question_sets.append(qs)
-                seen_stems.extend(q["question"] for q in qs)
+            question_sets = generate_batch_quizzes_with_ai(
+                extracted_content=bp["extracted_content"],
+                title=body.title,
+                topics=topic_dicts,
+                difficulty_mix=body.difficulty_mix.model_dump(),
+                num_sets=num_sets,
+                custom_instructions=body.custom_instructions,
+                settings=settings,
+            )
         elif settings.allow_demo_mode:
             if num_sets > 3:
                 raise HTTPException(

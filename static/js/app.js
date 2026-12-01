@@ -2671,6 +2671,14 @@ function bindWorkspaceEvents() {
     const numSets = Math.max(1, Number(f.numSets || 1));
     state.isGenerating = true;
     render();
+    let genElapsed = 0;
+    const genTimer = setInterval(() => {
+      genElapsed += 1;
+      const btn = document.getElementById("generate-quiz-btn");
+      if (btn) {
+        btn.innerHTML = `<span class="spinner spinner-sm"></span> Đang tạo ${numSets > 1 ? `bộ ${numSets} đề` : "bộ đề"}... (${genElapsed}s)`;
+      }
+    }, 1000);
     try {
       const payload = {
         blueprint_id: state.blueprint.id,
@@ -2711,6 +2719,7 @@ function bindWorkspaceEvents() {
         showToast(err.message, "error");
       }
     } finally {
+      clearInterval(genTimer);
       state.isGenerating = false;
       render();
     }
