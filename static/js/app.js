@@ -1,6 +1,6 @@
-import { api, getStoredToken, setFolderAccessToken, setStoredToken } from "./api.js?v=11";
-import { icon } from "./icons.js?v=11";
-import { escapeHtml, renderRichText } from "./markdown.js?v=11";
+import { api, getStoredToken, setFolderAccessToken, setStoredToken } from "./api.js?v=12";
+import { icon } from "./icons.js?v=12";
+import { escapeHtml, renderRichText } from "./markdown.js?v=12";
 
 const FOLDER_COLORS = [
   "#7C3AED",
@@ -62,6 +62,7 @@ const state = {
   // Step 1: Upload
   uploadFiles: [],
   uploadFolderId: "",
+  appendToExistingFolderId: "",
   isAnalyzing: false,
 
   // Step 2: Blueprint Editor
@@ -364,7 +365,9 @@ async function restoreFromRoute() {
 function loadBlueprintIntoEditor(bp) {
   state.blueprint = bp;
   const fallbackFolder =
+    (state.appendToExistingFolderId && state.folders.some((f) => f.id === state.appendToExistingFolderId) && state.appendToExistingFolderId) ||
     (bp.folder_id && state.folders.some((f) => f.id === bp.folder_id) && bp.folder_id) ||
+    state.uploadFolderId ||
     state.selectedFolderId ||
     (state.folders[0] && state.folders[0].id) ||
     "";
@@ -1312,20 +1315,22 @@ function renderDashboard() {
       <div class="row" style="flex-wrap:wrap;">
         ${
           activeFolder
-            ? `<button class="btn ${activeFolder.reference_count > 0 ? "btn-soft" : "btn-secondary"}" data-action="manage-folder-refs" data-id="${escapeHtml(activeFolder.id)}" title="Đính kèm giáo trình PDF/Word để AI trích dẫn chuẩn xác khi giải thích đáp án">
+            ? `<button class="btn btn-primary" data-action="add-quizzes-to-folder" data-id="${escapeHtml(activeFolder.id)}" title="Chọn nhanh các đề có sẵn từ thư mục khác hoặc tạo thêm đề mới vào thư mục này">
+                ${icon("plus", 17)} Bổ sung đề
+              </button>
+              <button class="btn ${activeFolder.reference_count > 0 ? "btn-soft" : "btn-secondary"}" data-action="manage-folder-refs" data-id="${escapeHtml(activeFolder.id)}" title="Đính kèm giáo trình PDF/Word để AI trích dẫn chuẩn xác khi giải thích đáp án">
                 ${icon("bookOpen", 17)} Giáo trình tham khảo${activeFolder.reference_count > 0 ? ` (${activeFolder.reference_count})` : ""}
               </button>
               <button class="btn ${activeFolder.is_shared ? "btn-soft" : "btn-secondary"}" data-action="share-folder" data-id="${escapeHtml(activeFolder.id)}">
                 ${icon(activeFolder.has_password ? "lock" : "share", 17)} ${activeFolder.is_shared ? "Chia sẻ & Mật khẩu" : "Chia sẻ thư mục"}
               </button>`
-            : ""
+            : `<button class="btn btn-secondary" data-action="new-folder">
+                ${icon("folderPlus", 17)} Thư mục mới
+              </button>
+              <button class="btn btn-primary" data-action="go-create">
+                ${icon("sparkles", 17)} Tạo đề từ tài liệu
+              </button>`
         }
-        <button class="btn btn-secondary" data-action="new-folder">
-          ${icon("folderPlus", 17)} Thư mục mới
-        </button>
-        <button class="btn btn-primary" data-action="go-create">
-          ${icon("sparkles", 17)} Tạo đề từ tài liệu
-        </button>
       </div>
     </div>
 
@@ -1370,10 +1375,13 @@ function renderDashboard() {
 // ============================================================================
 
 function renderCreateStep1() {
+  const appendFolder = state.appendToExistingFolderId
+    ? state.folders.find((f) => f.id === state.appendToExistingFolderId)
+    : null;
   const folderOptions = state.folders
     .map(
       (f) =>
-        `<option value="${escapeHtml(f.id)}" ${f.id === state.uploadFolderId ? "selected" : ""}>${escapeHtml(f.name)}</option>`
+        `<option value="${escapeHtml(f.id)}" ${f.id === state.uploadFolderId ? "selected" : ""}>${escapeHtml(f.name)} (${f.quiz_count} đề)</option>`
     )
     .join("");
 
@@ -1386,6 +1394,20 @@ function renderCreateStep1() {
         <span class="step-pill">3. Làm bài &amp; lưu đám mây</span>
       </div>
     </div>
+
+    ${
+      appendFolder
+        ? `
+        <div class="alert-box alert-info">
+          ${icon("folderPlus", 18)}
+          <div>
+            <strong>Đang bổ sung đề trực tiếp vào thư mục "${escapeHtml(appendFolder.name)}"</strong> (hiện có ${appendFolder.quiz_count} đề).
+            Bộ đề tạo mới sẽ lưu thẳng vào thư mục này và tự động đánh số nối tiếp nếu bạn tạo nhiều đề.
+          </div>
+        </div>
+      `
+        : ""
+    }
 
     <div class="page-header">
       <div>
@@ -2995,6 +3017,206 @@ function openEditQuizModal(quizSummary) {
   );
 }
 
+function openAddQuizzesToFolderModal(folder) {
+  let activeTab = "existing"; // "existing" | "create"
+  let mode = "move"; // "move" | "copy"
+  let searchText = "";
+  const selectedIds = new Set();
+
+  const renderModal = () => {
+    const folderMap = Object.fromEntries(state.folders.map((f) => [f.id, f]));
+    const candidates = state.quizzes.filter((q) => {
+      if (mode === "move" && q.folder_id === folder.id) return false;
+      if (searchText.trim()) {
+        const hay = `${q.title} ${(folderMap[q.folder_id]?.name || "")}`.toLowerCase();
+        if (!hay.includes(searchText.trim().toLowerCase())) return false;
+      }
+      return true;
+    });
+
+    const listHtml =
+      candidates.length === 0
+        ? `<div class="text-sm muted" style="padding:14px;border:1px dashed var(--border);border-radius:var(--radius-md);text-align:center;">
+            ${
+              searchText.trim()
+                ? "Không tìm thấy bộ đề phù hợp với từ khóa."
+                : "Tất cả bộ đề hiện có đều đã nằm trong thư mục này. Hãy chuyển sang tab <strong>Tạo thêm đề mới</strong> để tải tài liệu bổ sung!"
+            }
+          </div>`
+        : candidates
+            .map((q) => {
+              const curFolder = folderMap[q.folder_id];
+              const checked = selectedIds.has(q.id);
+              return `
+                <label class="file-item" style="cursor:pointer;padding:8px 10px;">
+                  <span class="row" style="gap:8px;min-width:0;flex:1;">
+                    <input type="checkbox" data-pick-add-quiz="${escapeHtml(q.id)}" ${checked ? "checked" : ""} style="width:16px;height:16px;accent-color:var(--primary);" />
+                    <span class="col" style="gap:2px;min-width:0;flex:1;">
+                      <span style="font-size:0.88rem;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(q.title)}</span>
+                      <span class="text-xs muted">
+                        ${curFolder ? `Đang ở: ${escapeHtml(curFolder.name)} · ` : ""}${q.question_count} câu · ${q.duration_minutes} phút
+                      </span>
+                    </span>
+                  </span>
+                </label>
+              `;
+            })
+            .join("");
+
+    openModal(
+      `
+        <div class="modal-header">
+          <h3 class="modal-title">${icon("folderPlus", 18)} Bổ sung đề vào "${escapeHtml(folder.name)}"</h3>
+          <button class="btn btn-ghost btn-icon" data-close>${icon("x", 18)}</button>
+        </div>
+
+        <div class="onboarding-tabs" role="tablist">
+          <button type="button" class="onboarding-tab ${activeTab === "existing" ? "active" : ""}" data-add-tab="existing" role="tab">
+            Chọn từ đề có sẵn
+          </button>
+          <button type="button" class="onboarding-tab ${activeTab === "create" ? "active" : ""}" data-add-tab="create" role="tab">
+            Tạo thêm đề từ tài liệu
+          </button>
+        </div>
+
+        ${
+          activeTab === "existing"
+            ? `
+            <div class="row" style="gap:14px;flex-wrap:wrap;">
+              <label class="row text-sm" style="cursor:pointer;">
+                <input type="radio" name="add-quiz-mode" value="move" ${mode === "move" ? "checked" : ""} style="accent-color:var(--primary);" />
+                Di chuyển sang thư mục này
+              </label>
+              <label class="row text-sm" style="cursor:pointer;">
+                <input type="radio" name="add-quiz-mode" value="copy" ${mode === "copy" ? "checked" : ""} style="accent-color:var(--primary);" />
+                Sao chép bản sao (giữ nguyên ở thư mục cũ)
+              </label>
+            </div>
+
+            <div class="row" style="gap:8px;">
+              <input id="add-quiz-search" class="input" type="search" placeholder="Tìm tên bộ đề hoặc tên thư mục..." value="${escapeHtml(searchText)}" style="flex:1;" />
+              ${
+                candidates.length > 0
+                  ? `<button type="button" class="btn btn-secondary btn-sm" id="add-quiz-select-all">
+                      ${candidates.every((c) => selectedIds.has(c.id)) ? "Bỏ chọn hết" : "Chọn tất cả"}
+                    </button>`
+                  : ""
+              }
+            </div>
+
+            <div class="col" style="gap:6px;max-height:240px;overflow-y:auto;padding-right:4px;">
+              ${listHtml}
+            </div>
+
+            <div class="modal-actions">
+              <button type="button" class="btn btn-secondary" data-close>Đóng</button>
+              <button type="button" class="btn btn-primary" id="confirm-add-quizzes-btn" ${selectedIds.size === 0 ? "disabled" : ""}>
+                ${icon("plus", 15)} ${mode === "move" ? "Chuyển" : "Sao chép"} ${selectedIds.size} đề vào thư mục
+              </button>
+            </div>
+          `
+            : `
+            <div class="alert-box alert-info">
+              ${icon("sparkles", 18)}
+              <div class="text-sm">
+                Tải lên tài liệu PDF, Word (.docx), TXT hoặc ảnh chụp để tạo thêm 1 hoặc nhiều bộ đề mới lưu thẳng vào <strong>${escapeHtml(folder.name)}</strong> (hiện có ${folder.quiz_count} đề).
+                <br/><span class="text-xs muted">Nếu bạn tạo nhiều bộ đề từ cùng ngân hàng câu hỏi, hệ thống tự ưu tiên lấy các câu chưa có trong thư mục và tự đánh số nối tiếp (Đề số ${folder.quiz_count + 1}...).</span>
+              </div>
+            </div>
+            <div class="modal-actions">
+              <button type="button" class="btn btn-secondary" data-close>Đóng</button>
+              <button type="button" class="btn btn-primary" id="go-create-into-folder-btn">
+                ${icon("upload", 16)} Chọn tài liệu &amp; Tạo đề ngay
+              </button>
+            </div>
+          `
+        }
+      `,
+      (root) => {
+        root.querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", closeModal));
+        root.querySelectorAll("[data-add-tab]").forEach((b) =>
+          b.addEventListener("click", () => {
+            activeTab = b.dataset.addTab;
+            renderModal();
+          })
+        );
+        root.querySelectorAll('input[name="add-quiz-mode"]').forEach((r) =>
+          r.addEventListener("change", () => {
+            mode = r.value;
+            selectedIds.clear();
+            renderModal();
+          })
+        );
+        const searchEl = root.querySelector("#add-quiz-search");
+        if (searchEl) {
+          searchEl.addEventListener("input", (e) => {
+            searchText = e.target.value;
+            const pos = e.target.selectionStart;
+            renderModal();
+            const restored = document.getElementById("add-quiz-search");
+            if (restored) {
+              restored.focus();
+              restored.setSelectionRange(pos, pos);
+            }
+          });
+        }
+        root.querySelector("#add-quiz-select-all")?.addEventListener("click", () => {
+          const allSelected = candidates.length > 0 && candidates.every((c) => selectedIds.has(c.id));
+          if (allSelected) {
+            candidates.forEach((c) => selectedIds.delete(c.id));
+          } else {
+            candidates.forEach((c) => selectedIds.add(c.id));
+          }
+          renderModal();
+        });
+        root.querySelectorAll("[data-pick-add-quiz]").forEach((cb) =>
+          cb.addEventListener("change", () => {
+            const qid = cb.dataset.pickAddQuiz;
+            if (cb.checked) selectedIds.add(qid);
+            else selectedIds.delete(qid);
+            const btn = root.querySelector("#confirm-add-quizzes-btn");
+            if (btn) {
+              btn.disabled = selectedIds.size === 0;
+              btn.innerHTML = `${icon("plus", 15)} ${mode === "move" ? "Chuyển" : "Sao chép"} ${selectedIds.size} đề vào thư mục`;
+            }
+          })
+        );
+        root.querySelector("#confirm-add-quizzes-btn")?.addEventListener("click", async (e) => {
+          const btn = e.currentTarget;
+          if (selectedIds.size === 0) return;
+          btn.disabled = true;
+          btn.innerHTML = `<span class="spinner spinner-sm"></span> Đang bổ sung...`;
+          try {
+            const res = await api.addQuizzesToFolder(folder.id, Array.from(selectedIds), mode);
+            closeModal();
+            await refreshWorkspaceData();
+            state.selectedFolderId = folder.id;
+            render();
+            showToast(
+              `Đã ${res.mode === "move" ? "chuyển" : "sao chép"} ${res.added_count} bộ đề vào thư mục "${res.folder_name}"!`,
+              "success"
+            );
+          } catch (err) {
+            showToast(err.message, "error");
+            btn.disabled = false;
+          }
+        });
+        root.querySelector("#go-create-into-folder-btn")?.addEventListener("click", () => {
+          closeModal();
+          clearExamTimer();
+          state.sidebarOpen = false;
+          state.uploadFolderId = folder.id;
+          state.appendToExistingFolderId = folder.id;
+          state.view = "create";
+          setHash("#/create");
+          render();
+        });
+      }
+    );
+  };
+  renderModal();
+}
+
 function openFolderReferencesModal(folder) {
   const loadAndRender = async () => {
     openModal(
@@ -3574,10 +3796,18 @@ function bindWorkspaceEvents() {
     b.addEventListener("click", () => {
       clearExamTimer();
       state.sidebarOpen = false;
+      state.appendToExistingFolderId = "";
       if (state.selectedFolderId) state.uploadFolderId = state.selectedFolderId;
       state.view = "create";
       setHash("#/create");
       render();
+    })
+  );
+
+  appEl.querySelectorAll('[data-action="add-quizzes-to-folder"]').forEach((b) =>
+    b.addEventListener("click", () => {
+      const f = state.folders.find((x) => x.id === b.dataset.id);
+      if (f) openAddQuizzesToFolderModal(f);
     })
   );
 
@@ -3998,9 +4228,11 @@ function bindWorkspaceEvents() {
     const maxSets = isBank ? 30 : bp && bp.is_demo ? 3 : 10;
     const nextSets = Math.max(1, Math.min(maxSets, parseInt(e.target.value, 10) || 1));
     state.bpForm.numSets = nextSets;
-    if (nextSets > 1) {
+    if (nextSets > 1 && !state.appendToExistingFolderId) {
       state.bpForm.createNewFolder = true;
       state.bpForm.newFolderName = `${(state.bpForm.title || "Bộ đề").slice(0, 45)} — Bộ ${nextSets} đề`;
+    } else if (nextSets <= 1) {
+      state.bpForm.createNewFolder = false;
     }
     render();
   });
@@ -4008,7 +4240,7 @@ function bindWorkspaceEvents() {
     b.addEventListener("click", () => {
       const nextSets = Number(b.dataset.sets);
       state.bpForm.numSets = nextSets;
-      if (nextSets > 1) {
+      if (nextSets > 1 && !state.appendToExistingFolderId) {
         state.bpForm.createNewFolder = true;
         state.bpForm.newFolderName = `${(state.bpForm.title || "Bộ đề").slice(0, 45)} — Bộ ${nextSets} đề`;
       } else {
@@ -4078,6 +4310,7 @@ function bindWorkspaceEvents() {
       };
       if (numSets > 1) {
         const res = await api.generateBatchQuizzes(payload);
+        state.appendToExistingFolderId = "";
         await refreshWorkspaceData();
         state.selectedFolderId = res.folder_id;
         state.view = "dashboard";
@@ -4089,9 +4322,17 @@ function bindWorkspaceEvents() {
         if (res.note) showToast(res.note, "info");
       } else {
         const quiz = await api.generateQuiz(payload);
+        const wasAppending = Boolean(state.appendToExistingFolderId);
+        state.appendToExistingFolderId = "";
         await refreshWorkspaceData();
         showToast(`Đã tạo thành công bộ đề "${quiz.title}" và lưu vào đám mây!`, "success");
-        await openQuizDetail(quiz.id, quiz);
+        if (wasAppending) {
+          state.selectedFolderId = quiz.folder_id;
+          state.view = "dashboard";
+          setHash(`#/folder/${quiz.folder_id}`);
+        } else {
+          await openQuizDetail(quiz.id, quiz);
+        }
       }
     } catch (err) {
       if (err.message && err.message.includes("AI_KEY_REQUIRED:")) {

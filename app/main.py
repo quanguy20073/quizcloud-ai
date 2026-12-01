@@ -49,6 +49,8 @@ from app.models import (
     ExplainQuestionResponse,
     ExplainQuizRequest,
     ExplainQuizResponse,
+    FolderAddQuizzesRequest,
+    FolderAddQuizzesResponse,
     FolderCreate,
     FolderOut,
     FolderReferenceOut,
@@ -637,6 +639,67 @@ def delete_folder(folder_id: str, user: Dict[str, Any] = Depends(get_owner_user)
     return {"deleted": True, "id": folder_id}
 
 
+@app.post("/api/folders/{folder_id}/add-quizzes", response_model=FolderAddQuizzesResponse)
+def add_quizzes_to_folder(
+    folder_id: str,
+    body: FolderAddQuizzesRequest,
+    user: Dict[str, Any] = Depends(get_owner_user),
+) -> FolderAddQuizzesResponse:
+    """Bulk move or copy existing owner-owned quizzes into an existing folder."""
+    storage = get_storage()
+    folder = storage.get_folder(folder_id)
+    if not folder or folder["user_id"] != user["id"]:
+        raise HTTPException(status_code=404, detail="Không tìm thấy thư mục đích.")
+
+    unique_ids = list(dict.fromkeys(qid.strip() for qid in body.quiz_ids if qid and qid.strip()))
+    if not unique_ids:
+        raise HTTPException(status_code=400, detail="Vui lòng chọn ít nhất 1 bộ đề để bổ sung.")
+
+    added = 0
+    clones_to_insert: List[Dict[str, Any]] = []
+    for qid in unique_ids:
+        q = storage.get_quiz(qid)
+        if not q or q["user_id"] != user["id"]:
+            continue
+        if body.mode == "move":
+            if q["folder_id"] == folder_id:
+                continue
+            updated = storage.update_quiz(qid, user["id"], {"folder_id": folder_id})
+            if updated:
+                added += 1
+        else:
+            clones_to_insert.append(
+                {
+                    "user_id": user["id"],
+                    "folder_id": folder_id,
+                    "title": q["title"] if q["folder_id"] != folder_id else f"{q['title']} (Bản sao)",
+                    "description": q.get("description", ""),
+                    "source_files": q.get("source_files", []),
+                    "duration_minutes": int(q["duration_minutes"]),
+                    "blueprint": q.get("blueprint", {}),
+                    "questions": q.get("questions", []),
+                    "is_shared": False,
+                    "share_code": None,
+                }
+            )
+
+    if clones_to_insert:
+        storage.create_quizzes_bulk(clones_to_insert)
+        added += len(clones_to_insert)
+
+    if added == 0:
+        raise HTTPException(status_code=400, detail="Không có bộ đề hợp lệ nào cần bổ sung vào thư mục này.")
+
+    folder_quizzes = storage.list_quizzes(user["id"], folder_id=folder_id)
+    return FolderAddQuizzesResponse(
+        folder_id=folder["id"],
+        folder_name=folder["name"],
+        mode=body.mode,
+        added_count=added,
+        folder_quiz_count=len(folder_quizzes),
+    )
+
+
 # ==============================================================================
 # Folder Reference Textbooks (Giáo trình tham khảo dùng cho RAG giải thích AI)
 # ==============================================================================
@@ -882,12 +945,14 @@ def generate_batch_quizzes(
         raise HTTPException(status_code=404, detail="Không tìm thấy bản phân tích tài liệu. Hãy tải lại tài liệu.")
 
     # Resolve target folder (either existing or newly auto-created for the batch)
+    existing_in_folder: List[Dict[str, Any]] = []
     if body.create_new_folder_name:
         folder = storage.create_folder(user["id"], body.create_new_folder_name, "#6D28D9")
     else:
         folder = storage.get_folder(body.folder_id)
         if not folder or folder["user_id"] != user["id"]:
             raise HTTPException(status_code=404, detail="Thư mục lưu bài thi không hợp lệ.")
+        existing_in_folder = storage.list_quizzes_in_folder(folder["id"])
 
     topic_dicts = [t.model_dump() for t in body.topics]
     active_count = sum(int(t["question_count"]) for t in topic_dicts if t.get("enabled", True))
@@ -905,8 +970,25 @@ def generate_batch_quizzes(
 
     try:
         if question_bank:
+            # Prefer unused questions if appending to an existing folder that already holds sets from the same bank
+            bank_for_sampling = question_bank
+            if existing_in_folder:
+                used_stems = {
+                    str(q_item.get("question") or "").strip().lower()
+                    for ex_q in existing_in_folder
+                    for q_item in (ex_q.get("questions") or [])
+                    if q_item.get("question")
+                }
+                if used_stems:
+                    unused = [
+                        q_item
+                        for q_item in question_bank
+                        if str(q_item.get("question") or "").strip().lower() not in used_stems
+                    ]
+                    if len(unused) >= active_count * num_sets:
+                        bank_for_sampling = unused
             question_sets, note = sample_batch_quizzes_from_mcq_bank(
-                question_bank=question_bank,
+                question_bank=bank_for_sampling,
                 topics=topic_dicts,
                 num_sets=num_sets,
             )
@@ -942,9 +1024,22 @@ def generate_batch_quizzes(
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Lỗi khi tạo bộ đề: {exc}")
 
+    # Auto-continue sequential numbering ("Đề số 16, 17...") when appending into an existing folder!
+    start_num = 1
+    if existing_in_folder and num_sets > 1:
+        import re as _re
+
+        max_seen = 0
+        for ex_q in existing_in_folder:
+            m_num = _re.search(r"Đề\s+số\s+(\d+)\b", str(ex_q.get("title") or ""), flags=_re.IGNORECASE)
+            if m_num:
+                max_seen = max(max_seen, int(m_num.group(1)))
+        start_num = (max_seen + 1) if max_seen > 0 else (len(existing_in_folder) + 1)
+
     items_to_save: List[Dict[str, Any]] = []
     unique_total = 0
-    for idx_s, qs in enumerate(question_sets, start=1):
+    for offset, qs in enumerate(question_sets):
+        idx_s = start_num + offset
         unique_total += len(qs)
         q_title = f"{body.title} — Đề số {idx_s:02d}" if num_sets > 1 else body.title
         items_to_save.append(

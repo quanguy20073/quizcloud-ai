@@ -122,6 +122,19 @@ class FolderOut(BaseModel):
     updated_at: str
 
 
+class FolderAddQuizzesRequest(BaseModel):
+    quiz_ids: List[str] = Field(..., min_length=1, max_length=100)
+    mode: Literal["move", "copy"] = "move"
+
+
+class FolderAddQuizzesResponse(BaseModel):
+    folder_id: str
+    folder_name: str
+    mode: Literal["move", "copy"]
+    added_count: int
+    folder_quiz_count: int
+
+
 class FolderReferenceOut(BaseModel):
     id: str
     folder_id: str

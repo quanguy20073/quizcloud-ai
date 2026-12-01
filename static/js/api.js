@@ -135,6 +135,11 @@ export const api = {
     request(`/api/folders/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
+  addQuizzesToFolder: (folderId, quizIds, mode = "move") =>
+    request(`/api/folders/${encodeURIComponent(folderId)}/add-quizzes`, {
+      method: "POST",
+      body: JSON.stringify({ quiz_ids: quizIds, mode }),
+    }),
   listFolderReferences: (folderId) =>
     request(`/api/folders/${encodeURIComponent(folderId)}/references`),
   uploadFolderReference: (folderId, files, title = "") => {

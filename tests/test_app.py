@@ -1049,6 +1049,138 @@ def test_free_access_catalog_and_locked_folder_preview(client: TestClient):
     )
 
 
+def test_add_existing_and_new_quizzes_into_existing_folder(client: TestClient):
+    """Verify bulk move/copy into an existing folder + sequential numbering & unused-question sampling when appending."""
+    owner = client.post("/api/auth/register", json={"display_name": "Chủ Thư Mục"}).json()
+    h_owner = {"X-Device-Token": owner["device_token"]}
+    guest = client.post("/api/auth/register", json={"display_name": "Khách", "guest_mode": True}).json()
+    h_guest = {"X-Device-Token": guest["device_token"]}
+
+    src_folder = client.post("/api/folders", json={"name": "Thư mục Nguồn", "color": "#2563EB"}, headers=h_owner).json()
+    dst_folder = client.post("/api/folders", json={"name": "Thư mục Đích", "color": "#7C3AED"}, headers=h_owner).json()
+
+    # Build a 20-question MCQ bank
+    lines = ["NGÂN HÀNG 20 CÂU", "Chương 1: CHỦ ĐỀ 1"]
+    ans = []
+    for i in range(1, 21):
+        lines.extend(
+            [
+                f"Câu {i}: Câu hỏi độc lập số {i} là gì?",
+                f"A. Phương án A{i}",
+                f"B. Phương án B{i}",
+                f"C. Phương án C{i}",
+                f"D. Phương án D{i}",
+            ]
+        )
+        ans.append(f"{i}.A")
+    lines.extend(["ĐÁP ÁN CHƯƠNG 1", " ".join(ans)])
+    bank_bytes = "\n".join(lines).encode("utf-8")
+
+    bp = client.post(
+        "/api/blueprints/analyze",
+        files=[("files", ("bank20.txt", bank_bytes, "text/plain"))],
+        data={"folder_id": dst_folder["id"]},
+        headers=h_owner,
+    ).json()
+    topics = bp["topics"]
+    topics[0]["question_count"] = 4
+
+    # 1. Generate initial 2 sets (Đề số 01, Đề số 02) into dst_folder -> uses 8 questions
+    b1 = client.post(
+        "/api/quizzes/generate-batch",
+        json={
+            "blueprint_id": bp["id"],
+            "folder_id": dst_folder["id"],
+            "title": "CNXHKH",
+            "duration_minutes": 10,
+            "topics": topics,
+            "num_sets": 2,
+        },
+        headers=h_owner,
+    ).json()
+    assert [q["title"] for q in b1["quizzes"]] == ["CNXHKH — Đề số 01", "CNXHKH — Đề số 02"]
+    stems_wave1 = {q_item["question"] for qz in b1["quizzes"] for q_item in qz["questions"]}
+    assert len(stems_wave1) == 8
+
+    # 2. Append 2 MORE sets directly into dst_folder -> auto-numbers Đề số 03, Đề số 04 & picks 8 UNUSED questions!
+    b2 = client.post(
+        "/api/quizzes/generate-batch",
+        json={
+            "blueprint_id": bp["id"],
+            "folder_id": dst_folder["id"],
+            "title": "CNXHKH",
+            "duration_minutes": 10,
+            "topics": topics,
+            "num_sets": 2,
+        },
+        headers=h_owner,
+    ).json()
+    assert [q["title"] for q in b2["quizzes"]] == ["CNXHKH — Đề số 03", "CNXHKH — Đề số 04"]
+    stems_wave2 = {q_item["question"] for qz in b2["quizzes"] for q_item in qz["questions"]}
+    assert len(stems_wave2) == 8
+    assert stems_wave1.isdisjoint(stems_wave2)
+
+    # 3. Create 2 quizzes in src_folder, copy 1 and move 1 into dst_folder
+    bp_sample = client.post(f"/api/blueprints/sample?folder_id={src_folder['id']}", headers=h_owner).json()
+    q_extra_1 = client.post(
+        "/api/quizzes/generate",
+        json={
+            "blueprint_id": bp_sample["id"],
+            "folder_id": src_folder["id"],
+            "title": "Đề Phụ 1",
+            "duration_minutes": 10,
+            "topics": bp_sample["topics"],
+            "use_demo": True,
+        },
+        headers=h_owner,
+    ).json()
+    q_extra_2 = client.post(
+        "/api/quizzes/generate",
+        json={
+            "blueprint_id": bp_sample["id"],
+            "folder_id": src_folder["id"],
+            "title": "Đề Phụ 2",
+            "duration_minutes": 10,
+            "topics": bp_sample["topics"],
+            "use_demo": True,
+        },
+        headers=h_owner,
+    ).json()
+
+    # Guest blocked with 403
+    assert (
+        client.post(
+            f"/api/folders/{dst_folder['id']}/add-quizzes",
+            json={"quiz_ids": [q_extra_1["id"]], "mode": "move"},
+            headers=h_guest,
+        ).status_code
+        == 403
+    )
+
+    # Copy q_extra_1 into dst_folder -> original stays in src_folder
+    copy_res = client.post(
+        f"/api/folders/{dst_folder['id']}/add-quizzes",
+        json={"quiz_ids": [q_extra_1["id"]], "mode": "copy"},
+        headers=h_owner,
+    )
+    assert copy_res.status_code == 200, copy_res.text
+    assert copy_res.json()["added_count"] == 1
+    assert copy_res.json()["folder_quiz_count"] == 5
+    assert len(client.get(f"/api/quizzes?folder_id={src_folder['id']}", headers=h_owner).json()) == 2
+
+    # Move q_extra_2 into dst_folder -> removed from src_folder, now in dst_folder
+    move_res = client.post(
+        f"/api/folders/{dst_folder['id']}/add-quizzes",
+        json={"quiz_ids": [q_extra_2["id"]], "mode": "move"},
+        headers=h_owner,
+    )
+    assert move_res.status_code == 200, move_res.text
+    assert move_res.json()["added_count"] == 1
+    assert move_res.json()["folder_quiz_count"] == 6
+    assert len(client.get(f"/api/quizzes?folder_id={src_folder['id']}", headers=h_owner).json()) == 1
+
+
+
 
 
 
