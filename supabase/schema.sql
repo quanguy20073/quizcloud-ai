@@ -94,3 +94,7 @@ alter table qc_folders enable row level security;
 alter table qc_blueprints enable row level security;
 alter table qc_quizzes enable row level security;
 alter table qc_attempts enable row level security;
+
+-- Cấp quyền đọc/ghi cho backend service_role
+grant usage on schema public to service_role;
+grant all privileges on table public.qc_users, public.qc_folders, public.qc_blueprints, public.qc_quizzes, public.qc_attempts to service_role;

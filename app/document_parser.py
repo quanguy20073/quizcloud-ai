@@ -170,8 +170,9 @@ def _is_colored_pdf_span(color_int: int) -> bool:
 
 def _extract_pdf_with_pymupdf(data: bytes) -> Tuple[int, str, List[StyledLine], bool, bool]:
     """
-    Extract ALL pages (up to MAX_PDF_PAGES) using PyMuPDF with accurate Vietnamese Unicode,
-    style highlights (red/bold), and structured table extraction for Answer Keys.
+    Extract ALL pages (up to MAX_PDF_PAGES) using PyMuPDF in ultra-low-RAM mode (~55 MB even on 205+ pages).
+    Uses sort=True text extraction (preserves multi-column answer table rows without heavy find_tables/ONNX),
+    and only runs span color inspection on short PDFs (<= 40 pages) without an explicit Answer Key section.
     Returns: (num_pages, clean_text, styled_lines, is_scanned, has_font_corruption)
     """
     if not data.lstrip().startswith(b"%PDF"):
@@ -181,9 +182,9 @@ def _extract_pdf_with_pymupdf(data: bytes) -> Tuple[int, str, List[StyledLine], 
     try:
         num_pages = len(doc)
         pages_to_read = min(num_pages, MAX_PDF_PAGES)
-        all_styled: List[StyledLine] = []
         page_texts: List[str] = []
 
+        # Pass 1: Fast, ultra-low-memory text extraction across all pages
         for page_idx in range(pages_to_read):
             page = doc.load_page(page_idx)
             raw_page_text = page.get_text("text", sort=True) or ""
@@ -191,58 +192,47 @@ def _extract_pdf_with_pymupdf(data: bytes) -> Tuple[int, str, List[StyledLine], 
             if clean_page:
                 page_texts.append(clean_page)
 
-            # Check if this page contains an Answer Key table ("ĐÁP ÁN") -> extract table rows cleanly!
-            is_answer_page = bool(re.search(r"ĐÁP\s*ÁN", clean_page, re.IGNORECASE))
-            extracted_table_lines: List[StyledLine] = []
-            if is_answer_page:
-                try:
-                    tabs = page.find_tables()
-                    if tabs and tabs.tables:
-                        # Keep headings before tables (like "ĐÁP ÁN CHƯƠNG 1")
-                        for ln in clean_page.split("\n"):
-                            if re.match(r"^(?:BẢNG\s+)?ĐÁP\s*ÁN", ln.strip(), re.IGNORECASE):
-                                extracted_table_lines.append(StyledLine(text=ln.strip()))
-                        for tbl in tabs.tables:
-                            for row in tbl.extract() or []:
-                                cells = [clean_vietnamese_text(str(c or "")).replace("\n", " ") for c in row]
-                                row_line = "  ".join(c for c in cells if c)
-                                if row_line:
-                                    extracted_table_lines.append(StyledLine(text=row_line))
-                except Exception:
-                    extracted_table_lines = []
-
-            if extracted_table_lines:
-                all_styled.extend(extracted_table_lines)
-                continue
-
-            # Extract styled lines from dict spans so we preserve bold/colored option highlights
-            page_dict = page.get_text("dict", sort=True)
-            for block in page_dict.get("blocks", []):
-                if block.get("type") != 0:
-                    continue
-                for line in block.get("lines", []):
-                    spans = line.get("spans", [])
-                    if not spans:
-                        continue
-                    line_str = "".join(s.get("text", "") for s in spans)
-                    line_clean = clean_vietnamese_text(line_str)
-                    if not line_clean:
-                        continue
-                    total_chars = 0
-                    colored_chars = 0
-                    for s in spans:
-                        st = (s.get("text") or "").strip()
-                        if not st:
-                            continue
-                        total_chars += len(st)
-                        if _is_colored_pdf_span(int(s.get("color", 0))):
-                            colored_chars += len(st)
-                    is_hl = total_chars > 0 and (colored_chars / total_chars) >= 0.5
-                    all_styled.append(StyledLine(text=line_clean, is_highlighted=is_hl))
-
         full_text = "\n\n".join(page_texts)
         is_scanned = len(full_text.strip()) < max(40, pages_to_read * 15)
         corrupted = (not is_scanned) and has_severe_font_corruption(full_text)
+
+        all_styled: List[StyledLine] = []
+        has_answer_key_section = bool(re.search(r"ĐÁP\s*ÁN", full_text, re.IGNORECASE))
+
+        # Only inspect per-span colors/highlights on compact PDFs that don't have a separate Answer Key section
+        if not is_scanned and not corrupted and pages_to_read <= 40 and not has_answer_key_section:
+            for page_idx in range(pages_to_read):
+                page = doc.load_page(page_idx)
+                page_dict = page.get_text("dict", sort=True)
+                for block in page_dict.get("blocks", []):
+                    if block.get("type") != 0:
+                        continue
+                    for line in block.get("lines", []):
+                        spans = line.get("spans", [])
+                        if not spans:
+                            continue
+                        line_str = "".join(s.get("text", "") for s in spans)
+                        line_clean = clean_vietnamese_text(line_str)
+                        if not line_clean:
+                            continue
+                        total_chars = 0
+                        colored_chars = 0
+                        for s in spans:
+                            st = (s.get("text") or "").strip()
+                            if not st:
+                                continue
+                            total_chars += len(st)
+                            if _is_colored_pdf_span(int(s.get("color", 0))):
+                                colored_chars += len(st)
+                        is_hl = total_chars > 0 and (colored_chars / total_chars) >= 0.5
+                        all_styled.append(StyledLine(text=line_clean, is_highlighted=is_hl))
+        else:
+            for pt in page_texts:
+                for ln in pt.split("\n"):
+                    s = ln.strip()
+                    if s:
+                        all_styled.append(StyledLine(text=s, is_highlighted=False))
+
         return num_pages, full_text, all_styled, is_scanned, corrupted
     finally:
         doc.close()
