@@ -1,0 +1,1095 @@
+from __future__ import annotations
+
+import random
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.ai_service import (
+    analyze_document_with_ai,
+    build_blueprint_from_mcq_bank,
+    demo_analyze_sample,
+    demo_generate_quiz,
+    generate_quiz_with_ai,
+    sample_batch_quizzes_from_mcq_bank,
+    sample_quiz_from_mcq_bank,
+)
+from app.config import BASE_DIR, Settings, get_settings, persist_gemini_api_key
+from app.document_parser import parse_uploaded_files
+from app.ip_utils import (
+    generate_device_token,
+    generate_recovery_code,
+    generate_share_code,
+    get_client_ip,
+    mask_recovery_code,
+)
+from app.models import (
+    AttemptOut,
+    AttemptResultOut,
+    BatchGenerateResponse,
+    BlueprintOut,
+    FolderCreate,
+    FolderOut,
+    FolderUpdate,
+    GenerateQuizRequest,
+    IdentifyResponse,
+    IpMatchedProfile,
+    QuizDetail,
+    QuizSummary,
+    QuizUpdateRequest,
+    RecoverRequest,
+    RegisterRequest,
+    ResumeByIpRequest,
+    SaveAiKeyRequest,
+    SaveProgressRequest,
+    StartAttemptRequest,
+    TopicScoreBreakdown,
+    UpdateProfileRequest,
+    UserPublic,
+)
+from app.storage import StorageBackend, compute_remaining_seconds, get_storage, utc_now_iso
+
+
+app = FastAPI(
+    title="QuizCloud AI",
+    version="1.0.0",
+    description="Tạo bài tập trắc nghiệm AI từ tài liệu với bố cục kiến thức tùy chỉnh và lưu trữ đám mây.",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+STATIC_DIR = BASE_DIR / "static"
+if STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+# ==============================================================================
+# Helpers & Dependencies
+# ==============================================================================
+
+def _to_user_public(row: Dict[str, Any]) -> UserPublic:
+    return UserPublic(
+        id=row["id"],
+        display_name=row["display_name"],
+        recovery_code=row["recovery_code"],
+        last_ip=row.get("last_ip", ""),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _to_attempt_out(row: Dict[str, Any]) -> AttemptOut:
+    mode = row.get("mode") or "exam"
+    if mode == "practice":
+        rem = 0 if row["status"] == "submitted" else 999999
+    else:
+        rem = compute_remaining_seconds(row["started_at"], int(row["duration_seconds"]), row["status"])
+    return AttemptOut(
+        id=row["id"],
+        quiz_id=row["quiz_id"],
+        user_id=row["user_id"],
+        user_name=row.get("user_name", ""),
+        mode=mode,
+        status=row["status"],
+        question_order=row.get("question_order", []),
+        option_orders=row.get("option_orders", {}),
+        answers={str(k): int(v) for k, v in (row.get("answers") or {}).items()},
+        flagged=list(row.get("flagged") or []),
+        duration_seconds=int(row["duration_seconds"]),
+        started_at=row["started_at"],
+        submitted_at=row.get("submitted_at"),
+        remaining_seconds=rem,
+        score_correct=int(row.get("score_correct", 0)),
+        score_total=int(row.get("score_total", 0)),
+        score_percent=float(row.get("score_percent", 0.0)),
+        updated_at=row["updated_at"],
+    )
+
+
+def _to_quiz_detail(row: Dict[str, Any], storage: StorageBackend) -> QuizDetail:
+    owner = storage.get_user_by_id(row["user_id"])
+    return QuizDetail(
+        id=row["id"],
+        user_id=row["user_id"],
+        folder_id=row["folder_id"],
+        title=row["title"],
+        description=row.get("description", ""),
+        source_files=row.get("source_files", []),
+        duration_minutes=int(row["duration_minutes"]),
+        blueprint=row.get("blueprint", {}),
+        questions=row.get("questions", []),
+        is_shared=bool(row.get("is_shared", False)),
+        share_code=row.get("share_code"),
+        owner_name=owner["display_name"] if owner else None,
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _grade_attempt(quiz: Dict[str, Any], attempt: Dict[str, Any]) -> tuple[int, int, float, List[TopicScoreBreakdown]]:
+    q_map = {q["id"]: q for q in (quiz.get("questions") or [])}
+    order = attempt.get("question_order") or list(q_map.keys())
+    answers = attempt.get("answers") or {}
+
+    correct = 0
+    total = 0
+    topic_stats: Dict[str, Dict[str, Any]] = {}
+
+    for qid in order:
+        q = q_map.get(qid)
+        if not q:
+            continue
+        total += 1
+        tid = q.get("topic_id", "general")
+        ttitle = q.get("topic_title", "Kiến thức chung")
+        if tid not in topic_stats:
+            topic_stats[tid] = {"topic_id": tid, "topic_title": ttitle, "correct": 0, "total": 0}
+        topic_stats[tid]["total"] += 1
+
+        chosen = answers.get(qid)
+        if chosen is not None and int(chosen) == int(q["correct_index"]):
+            correct += 1
+            topic_stats[tid]["correct"] += 1
+
+    pct = round((correct / total) * 100.0, 1) if total > 0 else 0.0
+    breakdown = [
+        TopicScoreBreakdown(
+            topic_id=s["topic_id"],
+            topic_title=s["topic_title"],
+            correct=s["correct"],
+            total=s["total"],
+            percent=round((s["correct"] / s["total"]) * 100.0, 1) if s["total"] > 0 else 0.0,
+        )
+        for s in topic_stats.values()
+    ]
+    return correct, total, pct, breakdown
+
+
+def get_current_user(
+    request: Request,
+    x_device_token: Optional[str] = Header(default=None, alias="X-Device-Token"),
+) -> Dict[str, Any]:
+    if not x_device_token:
+        raise HTTPException(status_code=401, detail="Vui lòng nhập tên hoặc khôi phục hồ sơ để tiếp tục.")
+    storage = get_storage()
+    user = storage.get_user_by_token(x_device_token.strip())
+    if not user:
+        raise HTTPException(status_code=401, detail="Phiên làm việc không hợp lệ. Vui lòng nhập lại mã cá nhân hoặc tạo hồ sơ mới.")
+    client_ip = get_client_ip(request)
+    if client_ip and user.get("last_ip") != client_ip:
+        updated = storage.update_user(user["id"], {"last_ip": client_ip})
+        if updated:
+            user = updated
+    return user
+
+
+# ==============================================================================
+# Health & System Status
+# ==============================================================================
+
+@app.get("/api/health")
+def health_check() -> Dict[str, Any]:
+    settings = get_settings()
+    storage = get_storage(settings)
+    return {
+        "status": "ok",
+        "storage_mode": storage.mode,
+        "ai_configured": settings.is_ai_configured,
+        "gemini_model": settings.gemini_model,
+    }
+
+
+@app.post("/api/settings/ai-key")
+def save_ai_key(
+    body: SaveAiKeyRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> Dict[str, Any]:
+    key = body.api_key.strip()
+    if len(key) < 15:
+        raise HTTPException(status_code=400, detail="Gemini API Key không hợp lệ (quá ngắn).")
+    new_settings = persist_gemini_api_key(key, body.model)
+    return {
+        "ai_configured": new_settings.is_ai_configured,
+        "gemini_model": new_settings.gemini_model,
+        "masked_key": f"{key[:6]}...{key[-4:]}",
+    }
+
+
+# ==============================================================================
+# Auth & Hybrid IP + Token + Recovery Code Identity
+# ==============================================================================
+
+@app.get("/api/auth/identify", response_model=IdentifyResponse)
+def identify_user(
+    request: Request,
+    x_device_token: Optional[str] = Header(default=None, alias="X-Device-Token"),
+) -> IdentifyResponse:
+    settings = get_settings()
+    storage = get_storage(settings)
+    client_ip = get_client_ip(request)
+
+    if x_device_token:
+        user = storage.get_user_by_token(x_device_token.strip())
+        if user:
+            if client_ip and user.get("last_ip") != client_ip:
+                user = storage.update_user(user["id"], {"last_ip": client_ip}) or user
+            return IdentifyResponse(
+                authenticated=True,
+                user=_to_user_public(user),
+                ip=client_ip,
+                ip_matched_users=[],
+                storage_mode=storage.mode,
+                ai_configured=settings.is_ai_configured,
+                allow_demo_mode=settings.allow_demo_mode,
+                gemini_model=settings.gemini_model,
+            )
+
+    matched_rows = storage.find_users_by_ip(client_ip)
+    matched = [
+        IpMatchedProfile(
+            id=r["id"],
+            display_name=r["display_name"],
+            recovery_code_hint=mask_recovery_code(r["recovery_code"]),
+            updated_at=r["updated_at"],
+        )
+        for r in matched_rows
+    ]
+    return IdentifyResponse(
+        authenticated=False,
+        user=None,
+        ip=client_ip,
+        ip_matched_users=matched,
+        storage_mode=storage.mode,
+        ai_configured=settings.is_ai_configured,
+        allow_demo_mode=settings.allow_demo_mode,
+        gemini_model=settings.gemini_model,
+    )
+
+
+@app.post("/api/auth/register")
+def register_user(body: RegisterRequest, request: Request) -> Dict[str, Any]:
+    storage = get_storage()
+    client_ip = get_client_ip(request)
+    token = generate_device_token()
+
+    # Ensure unique personal recovery code
+    recovery_code = generate_recovery_code(body.display_name)
+    for _ in range(10):
+        if not storage.get_user_by_recovery_code(recovery_code):
+            break
+        recovery_code = generate_recovery_code(body.display_name)
+
+    user = storage.create_user(
+        display_name=body.display_name,
+        recovery_code=recovery_code,
+        device_token=token,
+        last_ip=client_ip,
+    )
+    # Create a starter private folder for every new user
+    default_folder = storage.create_folder(user["id"], "Thư mục mặc định", "#7C3AED")
+    return {
+        "user": _to_user_public(user).model_dump(),
+        "device_token": token,
+        "default_folder": default_folder,
+    }
+
+
+@app.post("/api/auth/resume-by-ip")
+def resume_by_ip(body: ResumeByIpRequest, request: Request) -> Dict[str, Any]:
+    storage = get_storage()
+    client_ip = get_client_ip(request)
+    user = storage.get_user_by_id(body.user_id)
+    if not user or user.get("last_ip") != client_ip:
+        raise HTTPException(
+            status_code=403,
+            detail="Không tìm thấy hồ sơ khớp với địa chỉ IP hiện tại. Hãy dùng Mã cá nhân để khôi phục.",
+        )
+    updated = storage.update_user(user["id"], {"last_ip": client_ip}) or user
+    return {
+        "user": _to_user_public(updated).model_dump(),
+        "device_token": updated["device_token"],
+    }
+
+
+@app.post("/api/auth/recover")
+def recover_profile(body: RecoverRequest, request: Request) -> Dict[str, Any]:
+    storage = get_storage()
+    client_ip = get_client_ip(request)
+    user = storage.get_user_by_recovery_code(body.recovery_code)
+    if not user:
+        raise HTTPException(
+            status_code=404,
+            detail="Mã cá nhân không tồn tại. Vui lòng kiểm tra lại (ví dụ: MAI-4821).",
+        )
+    updated = storage.update_user(user["id"], {"last_ip": client_ip}) or user
+    return {
+        "user": _to_user_public(updated).model_dump(),
+        "device_token": updated["device_token"],
+    }
+
+
+@app.patch("/api/auth/me", response_model=UserPublic)
+def update_profile(body: UpdateProfileRequest, user: Dict[str, Any] = Depends(get_current_user)) -> UserPublic:
+    storage = get_storage()
+    updated = storage.update_user(user["id"], {"display_name": body.display_name})
+    if not updated:
+        raise HTTPException(status_code=404, detail="Không tìm thấy hồ sơ.")
+    return _to_user_public(updated)
+
+
+# ==============================================================================
+# Folders
+# ==============================================================================
+
+@app.get("/api/folders", response_model=List[FolderOut])
+def list_folders(user: Dict[str, Any] = Depends(get_current_user)) -> List[FolderOut]:
+    storage = get_storage()
+    folders = storage.list_folders(user["id"])
+    if not folders:
+        folders = [storage.create_folder(user["id"], "Thư mục mặc định", "#7C3AED")]
+    quizzes = storage.list_quizzes(user["id"])
+    counts: Dict[str, int] = {}
+    for q in quizzes:
+        fid = q["folder_id"]
+        counts[fid] = counts.get(fid, 0) + 1
+    return [
+        FolderOut(
+            id=f["id"],
+            user_id=f["user_id"],
+            name=f["name"],
+            color=f.get("color", "#7C3AED"),
+            quiz_count=counts.get(f["id"], 0),
+            created_at=f["created_at"],
+            updated_at=f["updated_at"],
+        )
+        for f in folders
+    ]
+
+
+@app.post("/api/folders", response_model=FolderOut)
+def create_folder(body: FolderCreate, user: Dict[str, Any] = Depends(get_current_user)) -> FolderOut:
+    storage = get_storage()
+    folder = storage.create_folder(user["id"], body.name, body.color)
+    return FolderOut(
+        id=folder["id"],
+        user_id=folder["user_id"],
+        name=folder["name"],
+        color=folder.get("color", "#7C3AED"),
+        quiz_count=0,
+        created_at=folder["created_at"],
+        updated_at=folder["updated_at"],
+    )
+
+
+@app.patch("/api/folders/{folder_id}", response_model=FolderOut)
+def update_folder(
+    folder_id: str,
+    body: FolderUpdate,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> FolderOut:
+    storage = get_storage()
+    updated = storage.update_folder(folder_id, user["id"], body.model_dump(exclude_none=True))
+    if not updated:
+        raise HTTPException(status_code=404, detail="Không tìm thấy thư mục.")
+    quizzes = storage.list_quizzes(user["id"], folder_id=folder_id)
+    return FolderOut(
+        id=updated["id"],
+        user_id=updated["user_id"],
+        name=updated["name"],
+        color=updated.get("color", "#7C3AED"),
+        quiz_count=len(quizzes),
+        created_at=updated["created_at"],
+        updated_at=updated["updated_at"],
+    )
+
+
+@app.delete("/api/folders/{folder_id}")
+def delete_folder(folder_id: str, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    storage = get_storage()
+    folders = storage.list_folders(user["id"])
+    if len(folders) <= 1:
+        raise HTTPException(status_code=400, detail="Cần giữ lại ít nhất 1 thư mục cá nhân.")
+    ok = storage.delete_folder(folder_id, user["id"])
+    if not ok:
+        raise HTTPException(status_code=404, detail="Không tìm thấy thư mục.")
+    return {"deleted": True, "id": folder_id}
+
+
+# ==============================================================================
+# Step 1: Analyze Documents -> Suggest Knowledge Blueprint
+# ==============================================================================
+
+def _to_blueprint_out(bp: Dict[str, Any]) -> BlueprintOut:
+    bank = bp.get("question_bank") or []
+    is_demo = (not bank) and ("Chế độ dùng thử" in (bp.get("reading_quality_note") or ""))
+    source_mode = "mcq_bank" if bank else ("demo" if is_demo else "ai")
+    matched = sum(1 for q in bank if q.get("has_verified_answer"))
+    return BlueprintOut(
+        id=bp["id"],
+        user_id=bp["user_id"],
+        folder_id=bp.get("folder_id"),
+        source_files=bp.get("source_files", []),
+        document_title=bp["document_title"],
+        summary=bp.get("summary", ""),
+        extracted_content=bp.get("extracted_content", ""),
+        reading_quality_note=bp.get("reading_quality_note", ""),
+        topics=bp.get("topics", []),
+        suggested_duration_minutes=int(bp.get("suggested_duration_minutes", 15)),
+        source_mode=source_mode,
+        question_bank_count=len(bank),
+        matched_answers_count=matched,
+        is_demo=is_demo,
+        created_at=bp["created_at"],
+    )
+
+
+@app.post("/api/blueprints/analyze", response_model=BlueprintOut)
+async def analyze_documents(
+    files: List[UploadFile] = File(...),
+    folder_id: Optional[str] = Form(default=None),
+    use_demo: bool = Form(default=False),
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> BlueprintOut:
+    settings = get_settings()
+    storage = get_storage(settings)
+
+    file_pairs: List[tuple[str, bytes]] = []
+    for f in files:
+        content = await f.read()
+        file_pairs.append((f.filename or "tai-lieu", content))
+
+    try:
+        bundle = parse_uploaded_files(file_pairs, max_total_mb=settings.max_upload_mb)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    try:
+        if bundle.mcq_bank and bundle.mcq_bank.is_mcq_bank:
+            # Structured Vietnamese MCQ Question Bank -> exact chapter & answer key extraction!
+            result = build_blueprint_from_mcq_bank(bundle)
+        elif settings.is_ai_configured and not use_demo:
+            result = analyze_document_with_ai(bundle, settings=settings)
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "AI_KEY_REQUIRED: Tài liệu này không phải ngân hàng câu hỏi trắc nghiệm có sẵn "
+                    "(hoặc là file ảnh/PDF scan) nên cần Gemini AI để đọc chuẩn dấu và tự biên soạn câu hỏi. "
+                    "Hãy bấm nút 'Cấu hình AI Key' trên góc trên để dán Gemini API Key miễn phí."
+                ),
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Lỗi khi phân tích tài liệu: {exc}")
+
+    saved = storage.create_blueprint(
+        {
+            "user_id": user["id"],
+            "folder_id": folder_id,
+            "source_files": bundle.file_names,
+            "document_title": result["document_title"],
+            "summary": result["summary"],
+            "extracted_content": result["extracted_content"],
+            "reading_quality_note": result["reading_quality_note"],
+            "topics": result["topics"],
+            "question_bank": result.get("question_bank", []),
+            "suggested_duration_minutes": result["suggested_duration_minutes"],
+        }
+    )
+    return _to_blueprint_out(saved)
+
+
+@app.post("/api/blueprints/sample", response_model=BlueprintOut)
+def create_sample_blueprint(
+    folder_id: Optional[str] = None,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> BlueprintOut:
+    storage = get_storage()
+    result = demo_analyze_sample()
+    saved = storage.create_blueprint(
+        {
+            "user_id": user["id"],
+            "folder_id": folder_id,
+            "source_files": ["Tai_lieu_mau_AI_va_Mang_May_Tinh.pdf"],
+            "document_title": result["document_title"],
+            "summary": result["summary"],
+            "extracted_content": result["extracted_content"],
+            "reading_quality_note": result["reading_quality_note"],
+            "topics": result["topics"],
+            "question_bank": [],
+            "suggested_duration_minutes": result["suggested_duration_minutes"],
+        }
+    )
+    return _to_blueprint_out(saved)
+
+
+@app.get("/api/blueprints/{blueprint_id}", response_model=BlueprintOut)
+def get_blueprint(blueprint_id: str, user: Dict[str, Any] = Depends(get_current_user)) -> BlueprintOut:
+    storage = get_storage()
+    bp = storage.get_blueprint(blueprint_id)
+    if not bp or bp["user_id"] != user["id"]:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bố cục kiến thức này.")
+    return _to_blueprint_out(bp)
+
+
+# ==============================================================================
+# Step 2: Generate Quiz from User-Adjusted Blueprint & Save to Cloud Folder
+# ==============================================================================
+
+@app.post("/api/quizzes/generate-batch", response_model=BatchGenerateResponse)
+def generate_batch_quizzes(
+    body: GenerateQuizRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> BatchGenerateResponse:
+    settings = get_settings()
+    storage = get_storage(settings)
+
+    bp = storage.get_blueprint(body.blueprint_id)
+    if not bp or bp["user_id"] != user["id"]:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bản phân tích tài liệu. Hãy tải lại tài liệu.")
+
+    # Resolve target folder (either existing or newly auto-created for the batch)
+    if body.create_new_folder_name:
+        folder = storage.create_folder(user["id"], body.create_new_folder_name, "#6D28D9")
+    else:
+        folder = storage.get_folder(body.folder_id)
+        if not folder or folder["user_id"] != user["id"]:
+            raise HTTPException(status_code=404, detail="Thư mục lưu bài thi không hợp lệ.")
+
+    topic_dicts = [t.model_dump() for t in body.topics]
+    active_count = sum(int(t["question_count"]) for t in topic_dicts if t.get("enabled", True))
+    question_bank = bp.get("question_bank") or []
+    num_sets = int(body.num_sets or 1)
+    max_q = 150 if question_bank else 60
+
+    if active_count <= 0:
+        raise HTTPException(status_code=400, detail="Tổng số câu hỏi mỗi đề phải lớn hơn 0.")
+    if active_count > max_q:
+        raise HTTPException(status_code=400, detail=f"Tối đa {max_q} câu hỏi cho mỗi bộ đề.")
+
+    note = ""
+    question_sets: List[List[Dict[str, Any]]] = []
+
+    try:
+        if question_bank:
+            question_sets, note = sample_batch_quizzes_from_mcq_bank(
+                question_bank=question_bank,
+                topics=topic_dicts,
+                num_sets=num_sets,
+            )
+        elif settings.is_ai_configured and not body.use_demo:
+            if num_sets > 10:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Với tài liệu giáo trình cần AI tự biên soạn mới, mỗi lần tạo tối đa 10 bộ đề để đảm bảo tốc độ và không trùng lặp.",
+                )
+            seen_stems: List[str] = []
+            for s_idx in range(num_sets):
+                extra = body.custom_instructions
+                if seen_stems:
+                    avoid_block = "\n".join(f"- {s[:110]}" for s in seen_stems[-60:])
+                    extra = (
+                        f"{extra}\n[QUAN TRỌNG — ĐỀ SỐ {s_idx + 1}/{num_sets}]: "
+                        f"TUYỆT ĐỐI KHÔNG lặp lại hoặc hỏi trùng ý với các câu đã tạo ở các đề trước:\n{avoid_block}"
+                    ).strip()
+                qs = generate_quiz_with_ai(
+                    extracted_content=bp["extracted_content"],
+                    title=f"{body.title} — Đề số {s_idx + 1:02d}" if num_sets > 1 else body.title,
+                    topics=topic_dicts,
+                    difficulty_mix=body.difficulty_mix.model_dump(),
+                    custom_instructions=extra,
+                    settings=settings,
+                )
+                question_sets.append(qs)
+                seen_stems.extend(q["question"] for q in qs)
+        elif settings.allow_demo_mode:
+            if num_sets > 3:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Tài liệu mẫu chỉ có 12 câu (tối đa 3 bộ đề nhỏ). Hãy tải file ngân hàng câu hỏi thật hoặc gắn Gemini API Key để tạo nhiều bộ đề.",
+                )
+            for _ in range(num_sets):
+                question_sets.append(demo_generate_quiz(extracted_content=bp["extracted_content"], topics=topic_dicts))
+        else:
+            raise HTTPException(status_code=503, detail="Chưa cấu hình GEMINI_API_KEY.")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Lỗi khi tạo bộ đề: {exc}")
+
+    created_quizzes: List[QuizDetail] = []
+    unique_total = 0
+    for idx_s, qs in enumerate(question_sets, start=1):
+        unique_total += len(qs)
+        q_title = f"{body.title} — Đề số {idx_s:02d}" if num_sets > 1 else body.title
+        saved = storage.create_quiz(
+            {
+                "user_id": user["id"],
+                "folder_id": folder["id"],
+                "title": q_title,
+                "description": bp.get("summary", ""),
+                "source_files": bp.get("source_files", []),
+                "duration_minutes": body.duration_minutes,
+                "blueprint": {
+                    "blueprint_id": bp["id"],
+                    "set_index": idx_s,
+                    "total_sets": num_sets,
+                    "topics": topic_dicts,
+                    "difficulty_mix": body.difficulty_mix.model_dump(),
+                    "custom_instructions": body.custom_instructions,
+                },
+                "questions": qs,
+                "is_shared": False,
+                "share_code": None,
+            }
+        )
+        created_quizzes.append(_to_quiz_detail(saved, storage))
+
+    return BatchGenerateResponse(
+        folder_id=folder["id"],
+        folder_name=folder["name"],
+        total_sets=len(created_quizzes),
+        unique_questions_used=unique_total,
+        note=note,
+        quizzes=created_quizzes,
+    )
+
+
+@app.post("/api/quizzes/generate", response_model=QuizDetail)
+def generate_quiz(
+    body: GenerateQuizRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> QuizDetail:
+    settings = get_settings()
+    storage = get_storage(settings)
+
+    bp = storage.get_blueprint(body.blueprint_id)
+    if not bp or bp["user_id"] != user["id"]:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bản phân tích tài liệu. Hãy tải lại tài liệu.")
+
+    folder = storage.get_folder(body.folder_id)
+    if not folder or folder["user_id"] != user["id"]:
+        raise HTTPException(status_code=404, detail="Thư mục lưu bài thi không hợp lệ.")
+
+    topic_dicts = [t.model_dump() for t in body.topics]
+    active_count = sum(int(t["question_count"]) for t in topic_dicts if t.get("enabled", True))
+    question_bank = bp.get("question_bank") or []
+    max_q = 150 if question_bank else 60
+    if active_count <= 0:
+        raise HTTPException(status_code=400, detail="Tổng số câu hỏi phải lớn hơn 0.")
+    if active_count > max_q:
+        raise HTTPException(status_code=400, detail=f"Tối đa {max_q} câu hỏi cho mỗi bộ đề.")
+
+    try:
+        if question_bank:
+            questions = sample_quiz_from_mcq_bank(
+                question_bank=question_bank,
+                topics=topic_dicts,
+            )
+        elif settings.is_ai_configured and not body.use_demo:
+            questions = generate_quiz_with_ai(
+                extracted_content=bp["extracted_content"],
+                title=body.title,
+                topics=topic_dicts,
+                difficulty_mix=body.difficulty_mix.model_dump(),
+                custom_instructions=body.custom_instructions,
+                settings=settings,
+            )
+        elif settings.allow_demo_mode:
+            questions = demo_generate_quiz(
+                extracted_content=bp["extracted_content"],
+                topics=topic_dicts,
+            )
+        else:
+            raise HTTPException(status_code=503, detail="Chưa cấu hình GEMINI_API_KEY.")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Lỗi khi sinh bộ câu hỏi: {exc}")
+
+    quiz = storage.create_quiz(
+        {
+            "user_id": user["id"],
+            "folder_id": folder["id"],
+            "title": body.title,
+            "description": bp.get("summary", ""),
+            "source_files": bp.get("source_files", []),
+            "duration_minutes": body.duration_minutes,
+            "blueprint": {
+                "blueprint_id": bp["id"],
+                "topics": topic_dicts,
+                "difficulty_mix": body.difficulty_mix.model_dump(),
+                "custom_instructions": body.custom_instructions,
+            },
+            "questions": questions,
+            "is_shared": False,
+            "share_code": None,
+        }
+    )
+    return _to_quiz_detail(quiz, storage)
+
+
+# ==============================================================================
+# Quiz CRUD & Sharing across Networks
+# ==============================================================================
+
+@app.get("/api/quizzes", response_model=List[QuizSummary])
+def list_quizzes(
+    folder_id: Optional[str] = None,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> List[QuizSummary]:
+    storage = get_storage()
+    quizzes = storage.list_quizzes(user["id"], folder_id=folder_id)
+    attempts = storage.list_user_attempts(user["id"])
+
+    by_quiz: Dict[str, List[Dict[str, Any]]] = {}
+    for a in attempts:
+        by_quiz.setdefault(a["quiz_id"], []).append(a)
+
+    summaries: List[QuizSummary] = []
+    for q in quizzes:
+        q_attempts = by_quiz.get(q["id"], [])
+        submitted = [a for a in q_attempts if a["status"] == "submitted"]
+        active = any(a["status"] == "in_progress" for a in q_attempts)
+        best = max((float(a.get("score_percent", 0.0)) for a in submitted), default=None)
+        summaries.append(
+            QuizSummary(
+                id=q["id"],
+                user_id=q["user_id"],
+                folder_id=q["folder_id"],
+                title=q["title"],
+                description=q.get("description", ""),
+                source_files=q.get("source_files", []),
+                duration_minutes=int(q["duration_minutes"]),
+                question_count=len(q.get("questions") or []),
+                is_shared=bool(q.get("is_shared", False)),
+                share_code=q.get("share_code"),
+                best_score_percent=best,
+                attempt_count=len(submitted),
+                has_active_attempt=active,
+                created_at=q["created_at"],
+                updated_at=q["updated_at"],
+            )
+        )
+    return summaries
+
+
+@app.get("/api/quizzes/{quiz_id}", response_model=QuizDetail)
+def get_quiz(quiz_id: str, user: Dict[str, Any] = Depends(get_current_user)) -> QuizDetail:
+    storage = get_storage()
+    quiz = storage.get_quiz(quiz_id)
+    if not quiz:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bộ đề.")
+    if quiz["user_id"] != user["id"] and not quiz.get("is_shared"):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền xem bộ đề riêng tư này.")
+    return _to_quiz_detail(quiz, storage)
+
+
+@app.patch("/api/quizzes/{quiz_id}", response_model=QuizDetail)
+def update_quiz(
+    quiz_id: str,
+    body: QuizUpdateRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> QuizDetail:
+    storage = get_storage()
+    quiz = storage.get_quiz(quiz_id)
+    if not quiz or quiz["user_id"] != user["id"]:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bộ đề.")
+
+    fields: Dict[str, Any] = {}
+    if body.title is not None:
+        fields["title"] = body.title.strip()
+    if body.duration_minutes is not None:
+        fields["duration_minutes"] = body.duration_minutes
+    if body.folder_id is not None:
+        folder = storage.get_folder(body.folder_id)
+        if not folder or folder["user_id"] != user["id"]:
+            raise HTTPException(status_code=404, detail="Thư mục đích không hợp lệ.")
+        fields["folder_id"] = folder["id"]
+    if body.is_shared is not None:
+        fields["is_shared"] = body.is_shared
+        if body.is_shared and not quiz.get("share_code"):
+            code = generate_share_code()
+            for _ in range(10):
+                if not storage.get_quiz_by_share_code(code):
+                    break
+                code = generate_share_code()
+            fields["share_code"] = code
+
+    updated = storage.update_quiz(quiz_id, user["id"], fields)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Cập nhật bộ đề thất bại.")
+    return _to_quiz_detail(updated, storage)
+
+
+@app.delete("/api/quizzes/{quiz_id}")
+def delete_quiz(quiz_id: str, user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+    storage = get_storage()
+    ok = storage.delete_quiz(quiz_id, user["id"])
+    if not ok:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bộ đề.")
+    return {"deleted": True, "id": quiz_id}
+
+
+@app.get("/api/share/{share_code}", response_model=QuizDetail)
+def get_shared_quiz(share_code: str) -> QuizDetail:
+    storage = get_storage()
+    quiz = storage.get_quiz_by_share_code(share_code)
+    if not quiz:
+        raise HTTPException(status_code=404, detail="Link chia sẻ không tồn tại hoặc chủ sở hữu đã tắt chia sẻ.")
+    return _to_quiz_detail(quiz, storage)
+
+
+@app.post("/api/share/{share_code}/clone", response_model=QuizDetail)
+def clone_shared_quiz(
+    share_code: str,
+    folder_id: Optional[str] = None,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> QuizDetail:
+    storage = get_storage()
+    source = storage.get_quiz_by_share_code(share_code)
+    if not source:
+        raise HTTPException(status_code=404, detail="Link chia sẻ không tồn tại hoặc đã bị tắt.")
+
+    folders = storage.list_folders(user["id"])
+    target_folder_id = folder_id
+    if target_folder_id:
+        if not any(f["id"] == target_folder_id for f in folders):
+            raise HTTPException(status_code=404, detail="Thư mục lưu không hợp lệ.")
+    else:
+        if not folders:
+            folders = [storage.create_folder(user["id"], "Thư mục mặc định", "#7C3AED")]
+        target_folder_id = folders[0]["id"]
+
+    cloned = storage.create_quiz(
+        {
+            "user_id": user["id"],
+            "folder_id": target_folder_id,
+            "title": f"{source['title']} (Bản sao)",
+            "description": source.get("description", ""),
+            "source_files": source.get("source_files", []),
+            "duration_minutes": source["duration_minutes"],
+            "blueprint": source.get("blueprint", {}),
+            "questions": source.get("questions", []),
+            "is_shared": False,
+            "share_code": None,
+        }
+    )
+    return _to_quiz_detail(cloned, storage)
+
+
+# ==============================================================================
+# Live Exam Attempts (Auto-saved in Cloud -> Refresh-proof!)
+# ==============================================================================
+
+@app.get("/api/quizzes/{quiz_id}/attempts", response_model=List[AttemptOut])
+def list_quiz_attempts(quiz_id: str, user: Dict[str, Any] = Depends(get_current_user)) -> List[AttemptOut]:
+    storage = get_storage()
+    quiz = storage.get_quiz(quiz_id)
+    if not quiz:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bộ đề.")
+    if quiz["user_id"] != user["id"] and not quiz.get("is_shared"):
+        raise HTTPException(status_code=403, detail="Không có quyền truy cập.")
+    rows = storage.list_attempts(quiz_id, user["id"])
+    return [_to_attempt_out(r) for r in rows]
+
+
+@app.post("/api/quizzes/{quiz_id}/attempts/start", response_model=AttemptOut)
+def start_or_resume_attempt(
+    quiz_id: str,
+    body: StartAttemptRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> AttemptOut:
+    storage = get_storage()
+    quiz = storage.get_quiz(quiz_id)
+    if not quiz:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bộ đề.")
+    if quiz["user_id"] != user["id"] and not quiz.get("is_shared"):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền làm bộ đề này.")
+
+    # Resume active attempt if exists (same mode) and user isn't explicitly requesting a fresh / filtered attempt
+    if not body.force_new and not body.only_question_ids:
+        active = storage.get_active_attempt(quiz_id, user["id"])
+        if active and (active.get("mode") or "exam") == body.mode:
+            if body.mode == "practice":
+                return _to_attempt_out(active)
+            rem = compute_remaining_seconds(active["started_at"], int(active["duration_seconds"]), active["status"])
+            if rem > 0:
+                return _to_attempt_out(active)
+            # Expired active exam attempt -> auto-submit it before starting a new one
+            correct, total, pct, _ = _grade_attempt(quiz, active)
+            storage.update_attempt(
+                active["id"],
+                user["id"],
+                {
+                    "status": "submitted",
+                    "submitted_at": utc_now_iso(),
+                    "score_correct": correct,
+                    "score_total": total,
+                    "score_percent": pct,
+                },
+            )
+
+    questions = quiz.get("questions") or []
+    if body.only_question_ids:
+        wanted = set(body.only_question_ids)
+        selected = [q for q in questions if q["id"] in wanted]
+        if not selected:
+            selected = questions
+    else:
+        selected = list(questions)
+
+    q_order = [q["id"] for q in selected]
+    if body.shuffle_questions:
+        random.shuffle(q_order)
+
+    option_orders: Dict[str, List[int]] = {}
+    for q in selected:
+        indices = list(range(len(q.get("options") or [])))
+        if body.shuffle_options:
+            random.shuffle(indices)
+        option_orders[q["id"]] = indices
+
+    duration_minutes = body.custom_duration_minutes or int(quiz["duration_minutes"])
+    if body.only_question_ids and not body.custom_duration_minutes:
+        # Proportional time when retrying only wrong questions
+        ratio = max(0.2, len(selected) / max(1, len(questions)))
+        duration_minutes = max(2, round(int(quiz["duration_minutes"]) * ratio))
+
+    attempt = storage.create_attempt(
+        {
+            "quiz_id": quiz_id,
+            "user_id": user["id"],
+            "user_name": user["display_name"],
+            "mode": body.mode,
+            "status": "in_progress",
+            "question_order": q_order,
+            "option_orders": option_orders,
+            "answers": {},
+            "flagged": [],
+            "duration_seconds": 0 if body.mode == "practice" else duration_minutes * 60,
+            "score_total": len(q_order),
+        }
+    )
+    return _to_attempt_out(attempt)
+
+
+@app.get("/api/attempts/{attempt_id}", response_model=AttemptOut)
+def get_attempt(attempt_id: str, user: Dict[str, Any] = Depends(get_current_user)) -> AttemptOut:
+    storage = get_storage()
+    attempt = storage.get_attempt(attempt_id)
+    if not attempt or attempt["user_id"] != user["id"]:
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên làm bài.")
+    return _to_attempt_out(attempt)
+
+
+@app.patch("/api/attempts/{attempt_id}/progress", response_model=AttemptOut)
+def save_attempt_progress(
+    attempt_id: str,
+    body: SaveProgressRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> AttemptOut:
+    storage = get_storage()
+    attempt = storage.get_attempt(attempt_id)
+    if not attempt or attempt["user_id"] != user["id"]:
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên làm bài.")
+    if attempt["status"] == "submitted":
+        return _to_attempt_out(attempt)
+
+    updated = storage.update_attempt(
+        attempt_id,
+        user["id"],
+        {"answers": body.answers, "flagged": body.flagged},
+    )
+    return _to_attempt_out(updated or attempt)
+
+
+@app.post("/api/attempts/{attempt_id}/submit", response_model=AttemptResultOut)
+def submit_attempt(
+    attempt_id: str,
+    body: Optional[SaveProgressRequest] = None,
+    user: Dict[str, Any] = Depends(get_current_user),
+) -> AttemptResultOut:
+    storage = get_storage()
+    attempt = storage.get_attempt(attempt_id)
+    if not attempt or attempt["user_id"] != user["id"]:
+        raise HTTPException(status_code=404, detail="Không tìm thấy phiên làm bài.")
+
+    quiz = storage.get_quiz(attempt["quiz_id"])
+    if not quiz:
+        raise HTTPException(status_code=404, detail="Bộ đề của phiên làm bài không còn tồn tại.")
+
+    if attempt["status"] != "submitted":
+        merged_answers = body.answers if body is not None else attempt.get("answers", {})
+        merged_flagged = body.flagged if body is not None else attempt.get("flagged", [])
+        attempt["answers"] = merged_answers
+        attempt["flagged"] = merged_flagged
+
+        correct, total, pct, breakdown = _grade_attempt(quiz, attempt)
+        attempt = storage.update_attempt(
+            attempt_id,
+            user["id"],
+            {
+                "status": "submitted",
+                "answers": merged_answers,
+                "flagged": merged_flagged,
+                "submitted_at": utc_now_iso(),
+                "score_correct": correct,
+                "score_total": total,
+                "score_percent": pct,
+            },
+        ) or attempt
+    else:
+        _, _, _, breakdown = _grade_attempt(quiz, attempt)
+
+    return AttemptResultOut(
+        attempt=_to_attempt_out(attempt),
+        quiz=_to_quiz_detail(quiz, storage),
+        topic_breakdown=breakdown,
+    )
+
+
+@app.get("/api/attempts/{attempt_id}/result", response_model=AttemptResultOut)
+def get_attempt_result(attempt_id: str, user: Dict[str, Any] = Depends(get_current_user)) -> AttemptResultOut:
+    storage = get_storage()
+    attempt = storage.get_attempt(attempt_id)
+    if not attempt or attempt["user_id"] != user["id"]:
+        raise HTTPException(status_code=404, detail="Không tìm thấy kết quả bài thi.")
+    quiz = storage.get_quiz(attempt["quiz_id"])
+    if not quiz:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bộ đề.")
+    _, _, _, breakdown = _grade_attempt(quiz, attempt)
+    return AttemptResultOut(
+        attempt=_to_attempt_out(attempt),
+        quiz=_to_quiz_detail(quiz, storage),
+        topic_breakdown=breakdown,
+    )
+
+
+# ==============================================================================
+# SPA Entrypoints
+# ==============================================================================
+
+@app.get("/")
+def serve_home() -> FileResponse:
+    return FileResponse(str(STATIC_DIR / "index.html"))
+
+
+@app.get("/s/{share_code}")
+def serve_shared_page(share_code: str) -> FileResponse:
+    return FileResponse(str(STATIC_DIR / "index.html"))

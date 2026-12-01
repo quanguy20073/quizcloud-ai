@@ -1,0 +1,28 @@
+[project]
+name = "quizcloud-ai"
+version = "1.0.0"
+description = "Web tạo bài tập trắc nghiệm AI từ tài liệu với bố cục kiến thức tùy chỉnh và lưu trữ đám mây"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "python-multipart>=0.0.17",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "google-genai>=3.5.0",
+    "python-docx>=1.1.2",
+    "pypdf>=5.1.0",
+    "pillow>=11.0.0",
+    "httpx>=0.28.0",
+    "python-dotenv>=1.0.1",
+    "pymupdf>=2.2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
