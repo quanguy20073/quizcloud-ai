@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import gc
 import random
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -76,6 +78,10 @@ if STATIC_DIR.exists():
 @app.exception_handler(RuntimeError)
 async def runtime_error_handler(request: Request, exc: RuntimeError) -> JSONResponse:
     return JSONResponse(status_code=500, content={"detail": str(exc)})
+
+
+# Limit concurrent heavy document parsing jobs so Render Free (512 MB RAM) never OOMs under multi-user traffic
+_UPLOAD_PARSE_SEMAPHORE = asyncio.Semaphore(2)
 
 
 # ==============================================================================
@@ -473,30 +479,36 @@ async def analyze_documents(
         content = await f.read()
         file_pairs.append((f.filename or "tai-lieu", content))
 
-    try:
-        bundle = parse_uploaded_files(file_pairs, max_total_mb=settings.max_upload_mb)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    async with _UPLOAD_PARSE_SEMAPHORE:
+        try:
+            bundle = await asyncio.to_thread(parse_uploaded_files, file_pairs, settings.max_upload_mb)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        finally:
+            file_pairs.clear()
 
-    try:
-        if bundle.mcq_bank and bundle.mcq_bank.is_mcq_bank:
-            # Structured Vietnamese MCQ Question Bank -> exact chapter & answer key extraction!
-            result = build_blueprint_from_mcq_bank(bundle)
-        elif settings.is_ai_configured and not use_demo:
-            result = analyze_document_with_ai(bundle, settings=settings)
-        else:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "AI_KEY_REQUIRED: Tài liệu này không phải ngân hàng câu hỏi trắc nghiệm có sẵn "
-                    "(hoặc là file ảnh/PDF scan) nên cần Gemini AI để đọc chuẩn dấu và tự biên soạn câu hỏi. "
-                    "Hãy bấm nút 'Cấu hình AI Key' trên góc trên để dán Gemini API Key miễn phí."
-                ),
-            )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Lỗi khi phân tích tài liệu: {exc}")
+        try:
+            if bundle.mcq_bank and bundle.mcq_bank.is_mcq_bank:
+                # Structured Vietnamese MCQ Question Bank -> exact chapter & answer key extraction!
+                result = build_blueprint_from_mcq_bank(bundle)
+            elif settings.is_ai_configured and not use_demo:
+                result = await asyncio.to_thread(analyze_document_with_ai, bundle, settings)
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "AI_KEY_REQUIRED: Tài liệu này không phải ngân hàng câu hỏi trắc nghiệm có sẵn "
+                        "(hoặc là file ảnh/PDF scan) nên cần Gemini AI để đọc chuẩn dấu và tự biên soạn câu hỏi. "
+                        "Hãy bấm nút 'Cấu hình AI Key' trên góc trên để dán Gemini API Key miễn phí."
+                    ),
+                )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Lỗi khi phân tích tài liệu: {exc}")
+        finally:
+            bundle.input_blocks.clear()
+            gc.collect()
 
     saved = storage.create_blueprint(
         {
