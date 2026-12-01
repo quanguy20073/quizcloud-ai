@@ -552,13 +552,20 @@ class SupabaseStorage(StorageBackend):
     mode = "supabase"
 
     def __init__(self, url: str, service_role_key: str):
-        self.base_url = url.rstrip("/") + "/rest/v1"
+        clean_url = url.strip().rstrip("/")
+        if clean_url.endswith("/rest/v1"):
+            clean_url = clean_url[: -len("/rest/v1")]
+        self.base_url = clean_url + "/rest/v1"
+        clean_key = service_role_key.strip()
         self.headers = {
-            "apikey": service_role_key,
-            "Authorization": f"Bearer {service_role_key}",
+            "apikey": clean_key,
             "Content-Type": "application/json",
             "Prefer": "return=representation",
         }
+        # Only attach Bearer JWT header for legacy 3-part JWT keys (eyJ...);
+        # newer Supabase sb_secret_... keys authenticate via apikey header alone.
+        if clean_key.count(".") == 2:
+            self.headers["Authorization"] = f"Bearer {clean_key}"
         self._client = httpx.Client(timeout=30.0)
 
     def _request(self, method: str, table: str, params: Optional[Dict[str, str]] = None, payload: Any = None) -> Any:
