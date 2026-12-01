@@ -29,7 +29,11 @@ from app.ip_utils import (
     generate_recovery_code,
     generate_share_code,
     get_client_ip,
+    hash_share_password,
+    make_folder_access_token,
     mask_recovery_code,
+    verify_folder_access_token,
+    verify_share_password,
 )
 from app.models import (
     AttemptOut,
@@ -50,8 +54,11 @@ from app.models import (
     ResumeByIpRequest,
     SaveAiKeyRequest,
     SaveProgressRequest,
+    SharedFolderOut,
+    SharedFolderQuizItem,
     StartAttemptRequest,
     TopicScoreBreakdown,
+    UnlockFolderRequest,
     UpdateProfileRequest,
     UserPublic,
 )
@@ -135,6 +142,96 @@ def _to_attempt_out(row: Dict[str, Any]) -> AttemptOut:
         score_total=int(row.get("score_total", 0)),
         score_percent=float(row.get("score_percent", 0.0)),
         updated_at=row["updated_at"],
+    )
+
+
+def _to_folder_out(row: Dict[str, Any], quiz_count: int = 0) -> FolderOut:
+    return FolderOut(
+        id=row["id"],
+        user_id=row["user_id"],
+        name=row["name"],
+        color=row.get("color", "#7C3AED"),
+        quiz_count=quiz_count,
+        is_shared=bool(row.get("is_shared", False)),
+        share_code=row.get("share_code"),
+        has_password=bool(row.get("share_password_hash")),
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def _can_access_quiz(
+    quiz: Dict[str, Any],
+    user: Dict[str, Any],
+    storage: StorageBackend,
+    folder_access_token: Optional[str] = None,
+) -> bool:
+    if quiz["user_id"] == user["id"]:
+        return True
+    if quiz.get("is_shared"):
+        return True
+    # Check if quiz belongs to a shared folder unlocked via link/password
+    folder = storage.get_folder(quiz["folder_id"])
+    if folder and folder.get("is_shared") and folder.get("share_code"):
+        pw_hash = folder.get("share_password_hash") or ""
+        if not pw_hash:
+            return True
+        if folder_access_token and verify_folder_access_token(
+            folder_access_token, folder["id"], folder["share_code"], pw_hash
+        ):
+            return True
+    return False
+
+
+def _build_shared_folder_out(
+    folder: Dict[str, Any],
+    storage: StorageBackend,
+    unlocked: bool,
+) -> SharedFolderOut:
+    owner = storage.get_user_by_id(folder["user_id"])
+    owner_name = owner["display_name"] if owner else None
+    pw_hash = folder.get("share_password_hash") or ""
+    has_pw = bool(pw_hash)
+    quizzes_raw = storage.list_quizzes_in_folder(folder["id"])
+
+    if not unlocked:
+        return SharedFolderOut(
+            locked=True,
+            has_password=has_pw,
+            folder_id=None,
+            folder_name=folder["name"],
+            folder_color=folder.get("color", "#7C3AED"),
+            owner_name=owner_name,
+            share_code=folder["share_code"],
+            quiz_count=len(quizzes_raw),
+            access_token=None,
+            quizzes=[],
+        )
+
+    token = make_folder_access_token(folder["id"], folder["share_code"], pw_hash)
+    items = [
+        SharedFolderQuizItem(
+            id=q["id"],
+            title=q["title"],
+            description=q.get("description", ""),
+            duration_minutes=int(q["duration_minutes"]),
+            question_count=len(q.get("questions") or []),
+            source_files=q.get("source_files", []),
+            created_at=q["created_at"],
+        )
+        for q in quizzes_raw
+    ]
+    return SharedFolderOut(
+        locked=False,
+        has_password=has_pw,
+        folder_id=folder["id"],
+        folder_name=folder["name"],
+        folder_color=folder.get("color", "#7C3AED"),
+        owner_name=owner_name,
+        share_code=folder["share_code"],
+        quiz_count=len(items),
+        access_token=token,
+        quizzes=items,
     )
 
 
@@ -387,33 +484,14 @@ def list_folders(user: Dict[str, Any] = Depends(get_current_user)) -> List[Folde
     for q in quizzes:
         fid = q["folder_id"]
         counts[fid] = counts.get(fid, 0) + 1
-    return [
-        FolderOut(
-            id=f["id"],
-            user_id=f["user_id"],
-            name=f["name"],
-            color=f.get("color", "#7C3AED"),
-            quiz_count=counts.get(f["id"], 0),
-            created_at=f["created_at"],
-            updated_at=f["updated_at"],
-        )
-        for f in folders
-    ]
+    return [_to_folder_out(f, counts.get(f["id"], 0)) for f in folders]
 
 
 @app.post("/api/folders", response_model=FolderOut)
 def create_folder(body: FolderCreate, user: Dict[str, Any] = Depends(get_current_user)) -> FolderOut:
     storage = get_storage()
     folder = storage.create_folder(user["id"], body.name, body.color)
-    return FolderOut(
-        id=folder["id"],
-        user_id=folder["user_id"],
-        name=folder["name"],
-        color=folder.get("color", "#7C3AED"),
-        quiz_count=0,
-        created_at=folder["created_at"],
-        updated_at=folder["updated_at"],
-    )
+    return _to_folder_out(folder, 0)
 
 
 @app.patch("/api/folders/{folder_id}", response_model=FolderOut)
@@ -423,19 +501,41 @@ def update_folder(
     user: Dict[str, Any] = Depends(get_current_user),
 ) -> FolderOut:
     storage = get_storage()
-    updated = storage.update_folder(folder_id, user["id"], body.model_dump(exclude_none=True))
+    existing = storage.get_folder(folder_id)
+    if not existing or existing["user_id"] != user["id"]:
+        raise HTTPException(status_code=404, detail="Không tìm thấy thư mục.")
+
+    fields: Dict[str, Any] = {}
+    if body.name is not None:
+        fields["name"] = body.name
+    if body.color is not None:
+        fields["color"] = body.color
+    if body.is_shared is not None:
+        fields["is_shared"] = body.is_shared
+        if body.is_shared and not existing.get("share_code"):
+            code = generate_share_code()
+            for _ in range(10):
+                if not storage.get_folder_by_share_code(code):
+                    break
+                code = generate_share_code()
+            fields["share_code"] = code
+    if body.share_password is not None:
+        pw = body.share_password.strip()
+        fields["share_password_hash"] = hash_share_password(pw) if pw else None
+
+    try:
+        updated = storage.update_folder(folder_id, user["id"], fields)
+    except RuntimeError as exc:
+        if "share_password_hash" in str(exc) or "is_shared" in str(exc) or "share_code" in str(exc):
+            raise HTTPException(
+                status_code=500,
+                detail="Bảng qc_folders trên Supabase chưa có cột chia sẻ. Hãy chạy 4 dòng SQL nâng cấp trong Supabase SQL Editor.",
+            )
+        raise
     if not updated:
         raise HTTPException(status_code=404, detail="Không tìm thấy thư mục.")
     quizzes = storage.list_quizzes(user["id"], folder_id=folder_id)
-    return FolderOut(
-        id=updated["id"],
-        user_id=updated["user_id"],
-        name=updated["name"],
-        color=updated.get("color", "#7C3AED"),
-        quiz_count=len(quizzes),
-        created_at=updated["created_at"],
-        updated_at=updated["updated_at"],
-    )
+    return _to_folder_out(updated, len(quizzes))
 
 
 @app.delete("/api/folders/{folder_id}")
@@ -795,18 +895,7 @@ async def get_workspace_bundle(user: Dict[str, Any] = Depends(get_current_user))
     for a in attempts:
         by_quiz.setdefault(a["quiz_id"], []).append(a)
 
-    folder_outs = [
-        FolderOut(
-            id=f["id"],
-            user_id=f["user_id"],
-            name=f["name"],
-            color=f.get("color", "#7C3AED"),
-            quiz_count=folder_counts.get(f["id"], 0),
-            created_at=f["created_at"],
-            updated_at=f["updated_at"],
-        ).model_dump()
-        for f in folders
-    ]
+    folder_outs = [_to_folder_out(f, folder_counts.get(f["id"], 0)).model_dump() for f in folders]
 
     quiz_outs = []
     for q in quizzes:
@@ -878,12 +967,16 @@ def list_quizzes(
 
 
 @app.get("/api/quizzes/{quiz_id}", response_model=QuizDetail)
-def get_quiz(quiz_id: str, user: Dict[str, Any] = Depends(get_current_user)) -> QuizDetail:
+def get_quiz(
+    quiz_id: str,
+    user: Dict[str, Any] = Depends(get_current_user),
+    x_folder_access_token: Optional[str] = Header(default=None, alias="X-Folder-Access-Token"),
+) -> QuizDetail:
     storage = get_storage()
     quiz = storage.get_quiz(quiz_id)
     if not quiz:
         raise HTTPException(status_code=404, detail="Không tìm thấy bộ đề.")
-    if quiz["user_id"] != user["id"] and not quiz.get("is_shared"):
+    if not _can_access_quiz(quiz, user, storage, x_folder_access_token):
         raise HTTPException(status_code=403, detail="Bạn không có quyền xem bộ đề riêng tư này.")
     return _to_quiz_detail(quiz, storage)
 
@@ -932,6 +1025,78 @@ def delete_quiz(quiz_id: str, user: Dict[str, Any] = Depends(get_current_user)) 
     if not ok:
         raise HTTPException(status_code=404, detail="Không tìm thấy bộ đề.")
     return {"deleted": True, "id": quiz_id}
+
+
+@app.get("/api/share/folder/{share_code}", response_model=SharedFolderOut)
+def get_shared_folder(
+    share_code: str,
+    x_folder_access_token: Optional[str] = Header(default=None, alias="X-Folder-Access-Token"),
+) -> SharedFolderOut:
+    storage = get_storage()
+    folder = storage.get_folder_by_share_code(share_code)
+    if not folder:
+        raise HTTPException(status_code=404, detail="Link chia sẻ thư mục không tồn tại hoặc chủ sở hữu đã tắt chia sẻ.")
+    pw_hash = folder.get("share_password_hash") or ""
+    unlocked = (not pw_hash) or (
+        bool(x_folder_access_token)
+        and verify_folder_access_token(x_folder_access_token, folder["id"], folder["share_code"], pw_hash)
+    )
+    return _build_shared_folder_out(folder, storage, unlocked=unlocked)
+
+
+@app.post("/api/share/folder/{share_code}/unlock", response_model=SharedFolderOut)
+def unlock_shared_folder(share_code: str, body: UnlockFolderRequest) -> SharedFolderOut:
+    storage = get_storage()
+    folder = storage.get_folder_by_share_code(share_code)
+    if not folder:
+        raise HTTPException(status_code=404, detail="Link chia sẻ thư mục không tồn tại hoặc đã bị tắt.")
+    pw_hash = folder.get("share_password_hash") or ""
+    if pw_hash and not verify_share_password(body.password.strip(), pw_hash):
+        raise HTTPException(status_code=403, detail="Mật khẩu thư mục không đúng. Vui lòng thử lại.")
+    return _build_shared_folder_out(folder, storage, unlocked=True)
+
+
+@app.post("/api/share/folder/{share_code}/clone", response_model=FolderOut)
+def clone_shared_folder(
+    share_code: str,
+    user: Dict[str, Any] = Depends(get_current_user),
+    x_folder_access_token: Optional[str] = Header(default=None, alias="X-Folder-Access-Token"),
+) -> FolderOut:
+    storage = get_storage()
+    source_folder = storage.get_folder_by_share_code(share_code)
+    if not source_folder:
+        raise HTTPException(status_code=404, detail="Link chia sẻ thư mục không tồn tại hoặc đã bị tắt.")
+    pw_hash = source_folder.get("share_password_hash") or ""
+    if pw_hash and not (
+        x_folder_access_token
+        and verify_folder_access_token(x_folder_access_token, source_folder["id"], source_folder["share_code"], pw_hash)
+    ):
+        raise HTTPException(status_code=403, detail="Vui lòng nhập mật khẩu mở khóa thư mục trước khi sao chép.")
+
+    source_quizzes = storage.list_quizzes_in_folder(source_folder["id"])
+    new_folder = storage.create_folder(
+        user["id"],
+        f"{source_folder['name']} (Bản sao)",
+        source_folder.get("color", "#7C3AED"),
+    )
+    if source_quizzes:
+        clones = [
+            {
+                "user_id": user["id"],
+                "folder_id": new_folder["id"],
+                "title": q["title"],
+                "description": q.get("description", ""),
+                "source_files": q.get("source_files", []),
+                "duration_minutes": int(q["duration_minutes"]),
+                "blueprint": q.get("blueprint", {}),
+                "questions": q.get("questions", []),
+                "is_shared": False,
+                "share_code": None,
+            }
+            for q in source_quizzes
+        ]
+        storage.create_quizzes_bulk(clones)
+    return _to_folder_out(new_folder, len(source_quizzes))
 
 
 @app.get("/api/share/{share_code}", response_model=QuizDetail)
@@ -986,12 +1151,16 @@ def clone_shared_quiz(
 # ==============================================================================
 
 @app.get("/api/quizzes/{quiz_id}/attempts", response_model=List[AttemptOut])
-def list_quiz_attempts(quiz_id: str, user: Dict[str, Any] = Depends(get_current_user)) -> List[AttemptOut]:
+def list_quiz_attempts(
+    quiz_id: str,
+    user: Dict[str, Any] = Depends(get_current_user),
+    x_folder_access_token: Optional[str] = Header(default=None, alias="X-Folder-Access-Token"),
+) -> List[AttemptOut]:
     storage = get_storage()
     quiz = storage.get_quiz(quiz_id)
     if not quiz:
         raise HTTPException(status_code=404, detail="Không tìm thấy bộ đề.")
-    if quiz["user_id"] != user["id"] and not quiz.get("is_shared"):
+    if not _can_access_quiz(quiz, user, storage, x_folder_access_token):
         raise HTTPException(status_code=403, detail="Không có quyền truy cập.")
     rows = storage.list_attempts(quiz_id, user["id"])
     return [_to_attempt_out(r) for r in rows]
@@ -1002,12 +1171,13 @@ def start_or_resume_attempt(
     quiz_id: str,
     body: StartAttemptRequest,
     user: Dict[str, Any] = Depends(get_current_user),
+    x_folder_access_token: Optional[str] = Header(default=None, alias="X-Folder-Access-Token"),
 ) -> AttemptOut:
     storage = get_storage()
     quiz = storage.get_quiz(quiz_id)
     if not quiz:
         raise HTTPException(status_code=404, detail="Không tìm thấy bộ đề.")
-    if quiz["user_id"] != user["id"] and not quiz.get("is_shared"):
+    if not _can_access_quiz(quiz, user, storage, x_folder_access_token):
         raise HTTPException(status_code=403, detail="Bạn không có quyền làm bộ đề này.")
 
     # Resume active attempt if exists (same mode) and user isn't explicitly requesting a fresh / filtered attempt
@@ -1180,4 +1350,9 @@ def serve_home() -> FileResponse:
 
 @app.get("/s/{share_code}")
 def serve_shared_page(share_code: str) -> FileResponse:
+    return FileResponse(str(STATIC_DIR / "index.html"))
+
+
+@app.get("/f/{share_code}")
+def serve_shared_folder_page(share_code: str) -> FileResponse:
     return FileResponse(str(STATIC_DIR / "index.html"))

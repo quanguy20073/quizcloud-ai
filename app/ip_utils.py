@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import secrets
 import string
 import unicodedata
@@ -55,3 +57,33 @@ def generate_device_token() -> str:
 def generate_share_code() -> str:
     alphabet = "abcdefghjkmnpqrstuvwxyz23456789"
     return "".join(secrets.choice(alphabet) for _ in range(8))
+
+
+def hash_share_password(password: str) -> str:
+    """Create a salted SHA-256 password hash (format: salt$hex)."""
+    salt = secrets.token_hex(12)
+    digest = hashlib.sha256(f"{salt}:{password}".encode("utf-8")).hexdigest()
+    return f"{salt}${digest}"
+
+
+def verify_share_password(password: str, stored_hash: str) -> bool:
+    """Constant-time verification against a stored salted SHA-256 hash."""
+    if not stored_hash or "$" not in stored_hash:
+        return False
+    salt, expected = stored_hash.split("$", 1)
+    actual = hashlib.sha256(f"{salt}:{password}".encode("utf-8")).hexdigest()
+    return hmac.compare_digest(actual, expected)
+
+
+def make_folder_access_token(folder_id: str, share_code: str, password_hash: str) -> str:
+    """Derive a deterministic access token bound to folder_id, share_code, and current password_hash."""
+    msg = f"qc-folder:{folder_id}:{share_code}".encode("utf-8")
+    key = (password_hash or "public-no-password").encode("utf-8")
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def verify_folder_access_token(token: str, folder_id: str, share_code: str, password_hash: str) -> bool:
+    if not token:
+        return False
+    expected = make_folder_access_token(folder_id, share_code, password_hash)
+    return hmac.compare_digest(token.strip(), expected)

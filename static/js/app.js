@@ -1,4 +1,4 @@
-import { api, getStoredToken, setStoredToken } from "./api.js";
+import { api, getStoredToken, setFolderAccessToken, setStoredToken } from "./api.js";
 import { icon } from "./icons.js";
 import { escapeHtml, renderRichText } from "./markdown.js";
 
@@ -42,12 +42,15 @@ const state = {
   searchQuery: "",
   sidebarOpen: false,
 
-  // Active route/view: "dashboard" | "create" | "blueprint" | "quiz" | "exam" | "result"
+  // Active route/view: "dashboard" | "create" | "blueprint" | "quiz" | "exam" | "result" | "shared-folder"
   view: "dashboard",
 
   // Shared link flow
   sharedCode: null,
   sharedQuizPreview: null,
+  sharedFolderCode: null,
+  sharedFolderPreview: null,
+  sharedFolderData: null,
 
   // Onboarding UI state
   onboardingTab: "new", // "new" | "recover"
@@ -229,6 +232,12 @@ async function refreshWorkspaceData() {
 async function restoreFromRoute() {
   clearExamTimer();
 
+  // If user arrived via /f/{share_code}
+  if (state.sharedFolderCode && !window.location.hash) {
+    await openSharedFolderView(state.sharedFolderCode);
+    return;
+  }
+
   // If user arrived via /s/{share_code}
   if (state.sharedCode && !window.location.hash) {
     try {
@@ -244,6 +253,10 @@ async function restoreFromRoute() {
   const [route, param] = hash.replace(/^#\/?/, "").split("/");
 
   try {
+    if (route === "shared-folder" && param) {
+      await openSharedFolderView(param);
+      return;
+    }
     if (route === "create") {
       state.view = "create";
       render();
@@ -307,6 +320,26 @@ function loadBlueprintIntoEditor(bp) {
     customInstructions: "",
     showExtractedPreview: false,
   };
+}
+
+async function openSharedFolderView(shareCode) {
+  clearExamTimer();
+  try {
+    const data = await api.getSharedFolder(shareCode);
+    if (!data.locked && data.access_token) {
+      setFolderAccessToken(data.access_token);
+    }
+    state.sharedFolderCode = shareCode;
+    state.sharedFolderData = data;
+    state.view = "shared-folder";
+    setHash(`#/shared-folder/${shareCode}`);
+    render();
+  } catch (err) {
+    showToast(err.message, "error");
+    state.view = "dashboard";
+    setHash("#/dashboard");
+    render();
+  }
 }
 
 async function openQuizDetail(quizId, preloadedQuiz = null) {
@@ -393,7 +426,7 @@ async function openAttemptResult(attemptId) {
 async function boot() {
   initTheme();
 
-  // Detect /s/{share_code}
+  // Detect /s/{share_code} or /f/{share_code}
   const match = window.location.pathname.match(/^\/s\/([a-zA-Z0-9_-]+)/);
   if (match) {
     state.sharedCode = match[1];
@@ -401,6 +434,15 @@ async function boot() {
       state.sharedQuizPreview = await api.getSharedQuiz(state.sharedCode);
     } catch {
       state.sharedQuizPreview = null;
+    }
+  }
+  const folderMatch = window.location.pathname.match(/^\/f\/([a-zA-Z0-9_-]+)/);
+  if (folderMatch) {
+    state.sharedFolderCode = folderMatch[1];
+    try {
+      state.sharedFolderPreview = await api.getSharedFolder(state.sharedFolderCode);
+    } catch {
+      state.sharedFolderPreview = null;
     }
   }
 
@@ -447,6 +489,7 @@ function render() {
   else if (state.view === "quiz") mainHtml = renderQuizLaunchpad();
   else if (state.view === "exam") mainHtml = renderExamPlayer();
   else if (state.view === "result") mainHtml = renderResultView();
+  else if (state.view === "shared-folder") mainHtml = renderSharedFolderView();
 
   appEl.innerHTML = `
     <div class="workspace-shell">
@@ -481,6 +524,18 @@ function renderOnboarding() {
           ${state.sharedQuizPreview.owner_name ? ` · Tạo bởi ${escapeHtml(state.sharedQuizPreview.owner_name)}` : ""}
         </span>
         <span class="text-xs muted">Nhập tên của bạn một lần để bắt đầu làm bài và tự động lưu điểm lên đám mây.</span>
+      </div>
+    `
+    : state.sharedFolderPreview
+    ? `
+      <div class="shared-invite-banner">
+        <strong>${state.sharedFolderPreview.has_password ? icon("lock", 15) + " " : ""}Thư mục được chia sẻ: ${escapeHtml(state.sharedFolderPreview.folder_name)}</strong>
+        <span class="text-sm">
+          ${state.sharedFolderPreview.quiz_count} bộ đề
+          ${state.sharedFolderPreview.owner_name ? ` · Chia sẻ bởi ${escapeHtml(state.sharedFolderPreview.owner_name)}` : ""}
+          ${state.sharedFolderPreview.has_password ? " · Bảo vệ bằng mật khẩu" : ""}
+        </span>
+        <span class="text-xs muted">Nhập tên của bạn trước để mở khóa và làm các bài tập trong thư mục này.</span>
       </div>
     `
     : "";
@@ -720,10 +775,14 @@ function renderSidebar() {
                   <span class="folder-item-left">
                     <span class="folder-dot" style="background:${escapeHtml(f.color || "#7C3AED")}"></span>
                     <span class="folder-name-text">${escapeHtml(f.name)}</span>
+                    ${f.is_shared ? `<span title="${f.has_password ? "Đang chia sẻ có mật khẩu" : "Đang chia sẻ công khai"}" style="color:var(--info);display:inline-flex;">${icon(f.has_password ? "lock" : "share", 13)}</span>` : ""}
                   </span>
                   <span class="folder-count">${f.quiz_count}</span>
                 </button>
                 <div class="folder-actions">
+                  <button class="btn btn-ghost btn-icon" style="width:28px;height:28px;min-height:28px;" data-action="share-folder" data-id="${escapeHtml(f.id)}" title="Chia sẻ thư mục" aria-label="Chia sẻ thư mục ${escapeHtml(f.name)}">
+                    ${icon("share", 14)}
+                  </button>
                   <button class="btn btn-ghost btn-icon" style="width:28px;height:28px;min-height:28px;" data-action="edit-folder" data-id="${escapeHtml(f.id)}" title="Đổi tên thư mục" aria-label="Đổi tên thư mục ${escapeHtml(f.name)}">
                     ${icon("edit", 14)}
                   </button>
@@ -823,7 +882,14 @@ function renderDashboard() {
           Mọi thư mục, bộ đề và tiến độ làm bài đều được tự động lưu trữ — làm mới trang (F5) không mất dữ liệu.
         </p>
       </div>
-      <div class="row">
+      <div class="row" style="flex-wrap:wrap;">
+        ${
+          activeFolder
+            ? `<button class="btn ${activeFolder.is_shared ? "btn-soft" : "btn-secondary"}" data-action="share-folder" data-id="${escapeHtml(activeFolder.id)}">
+                ${icon(activeFolder.has_password ? "lock" : "share", 17)} ${activeFolder.is_shared ? "Chia sẻ & Mật khẩu" : "Chia sẻ thư mục"}
+              </button>`
+            : ""
+        }
         <button class="btn btn-secondary" data-action="new-folder">
           ${icon("folderPlus", 17)} Thư mục mới
         </button>
@@ -1891,6 +1957,98 @@ function renderResultView() {
 }
 
 // ============================================================================
+// View 7: Shared Folder (Password Unlock & Quiz List)
+// ============================================================================
+
+function renderSharedFolderView() {
+  const sf = state.sharedFolderData;
+  if (!sf) return `<p>Không tìm thấy thư mục được chia sẻ.</p>`;
+
+  if (sf.locked) {
+    return `
+      <div class="row-between">
+        <button class="btn btn-ghost btn-sm" data-action="go-home">${icon("arrowLeft", 16)} Về thư mục của tôi</button>
+      </div>
+      <div class="card card-padded col" style="max-width:480px;margin:24px auto;gap:16px;">
+        <div class="row" style="gap:12px;">
+          <div class="empty-icon" style="width:48px;height:48px;">${icon("lock", 24)}</div>
+          <div>
+            <h1 style="margin:0;font-size:1.25rem;">${escapeHtml(sf.folder_name)}</h1>
+            <p class="text-xs muted" style="margin:2px 0 0;">
+              ${sf.quiz_count} bộ đề${sf.owner_name ? ` · Chia sẻ bởi ${escapeHtml(sf.owner_name)}` : ""}
+            </p>
+          </div>
+        </div>
+        <div class="alert-box alert-info">
+          ${icon("shield", 17)}
+          <span>Thư mục này được chủ sở hữu bảo vệ bằng mật khẩu. Nhập mật khẩu để mở xem và làm toàn bộ ${sf.quiz_count} bộ đề bên trong.</span>
+        </div>
+        <form id="unlock-folder-form" class="col">
+          <div class="field">
+            <label for="unlock-folder-pw">Mật khẩu thư mục</label>
+            <input id="unlock-folder-pw" class="input" type="password" placeholder="Nhập mật khẩu..." required autofocus />
+          </div>
+          <button type="submit" class="btn btn-primary btn-lg w-full" id="unlock-folder-btn">
+            ${icon("unlock", 18)} Mở khóa thư mục
+          </button>
+        </form>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="row-between">
+      <button class="btn btn-ghost btn-sm" data-action="go-home">${icon("arrowLeft", 16)} Về thư mục của tôi</button>
+      <button class="btn btn-primary btn-sm" data-action="clone-shared-folder" data-code="${escapeHtml(sf.share_code)}">
+        ${icon("folderPlus", 16)} Lưu toàn bộ thư mục về máy tôi
+      </button>
+    </div>
+
+    <div class="page-header">
+      <div>
+        <div class="row" style="margin-bottom:6px;flex-wrap:wrap;">
+          <span class="badge badge-info">${icon(sf.has_password ? "unlock" : "share", 13)} Thư mục được chia sẻ${sf.has_password ? " (Đã mở khóa)" : ""}</span>
+          ${sf.owner_name ? `<span class="badge badge-neutral">${icon("user", 13)} ${escapeHtml(sf.owner_name)}</span>` : ""}
+          <span class="badge badge-primary">${sf.quizzes.length} bộ đề</span>
+        </div>
+        <h1 class="page-title">${escapeHtml(sf.folder_name)}</h1>
+        <p class="page-subtitle">Chọn bất kỳ bộ đề nào bên dưới để Thi thử tính giờ hoặc Ôn luyện nhanh — kết quả của riêng bạn vẫn tự động lưu lên đám mây.</p>
+      </div>
+    </div>
+
+    ${
+      sf.quizzes.length === 0
+        ? `<div class="empty-state"><p class="muted">Thư mục này hiện chưa có bộ đề nào.</p></div>`
+        : `
+        <div class="quiz-grid">
+          ${sf.quizzes
+            .map(
+              (q) => `
+            <article class="quiz-card">
+              <div class="quiz-card-top">
+                <h3 class="quiz-card-title">${escapeHtml(q.title)}</h3>
+              </div>
+              ${q.description ? `<p class="quiz-card-desc">${escapeHtml(q.description)}</p>` : ""}
+              <div class="quiz-meta-row">
+                <span class="badge badge-primary">${q.question_count} câu</span>
+                <span class="badge badge-neutral">${icon("clock", 12)} ${q.duration_minutes} phút</span>
+              </div>
+              <div class="quiz-card-footer">
+                <button class="btn btn-primary btn-sm" data-action="open-quiz" data-id="${escapeHtml(q.id)}">
+                  ${icon("play", 15)} Mở bài thi
+                </button>
+              </div>
+            </article>
+          `
+            )
+            .join("")}
+        </div>
+      `
+    }
+  `;
+}
+
+// ============================================================================
 // Actions & Modals
 // ============================================================================
 
@@ -1951,6 +2109,122 @@ function openFolderModal(existing = null) {
       });
     }
   );
+}
+
+function openShareFolderModal(folder) {
+  const renderModal = (f) => {
+    const shareUrl = f.share_code ? `${window.location.origin}/f/${f.share_code}` : "";
+    openModal(
+      `
+        <div class="modal-header">
+          <h3 class="modal-title">Chia sẻ thư mục "${escapeHtml(f.name)}"</h3>
+          <button class="btn btn-ghost btn-icon" data-close>${icon("x", 18)}</button>
+        </div>
+        <p class="text-sm muted" style="margin:0;">
+          Chia sẻ trọn bộ <strong>${f.quiz_count} bài tập trắc nghiệm</strong> trong thư mục này bằng 1 đường link duy nhất (có thể đặt mật khẩu bảo vệ).
+        </p>
+
+        <div class="file-item">
+          <div>
+            <strong>Cho phép truy cập thư mục qua link</strong>
+            <div class="text-xs muted">${f.is_shared ? "Đang bật chia sẻ" : "Đang riêng tư — chỉ mình bạn thấy"}</div>
+          </div>
+          <button class="btn ${f.is_shared ? "btn-danger-soft" : "btn-primary"} btn-sm" id="toggle-folder-share-btn">
+            ${f.is_shared ? "Tắt chia sẻ" : "Bật chia sẻ ngay"}
+          </button>
+        </div>
+
+        ${
+          f.is_shared && shareUrl
+            ? `
+            <div class="field">
+              <label>Link chia sẻ thư mục</label>
+              <div class="row">
+                <input class="input mono text-xs" readonly value="${escapeHtml(shareUrl)}" />
+                <button class="btn btn-primary" id="copy-folder-url-btn">${icon("copy", 16)} Chép</button>
+              </div>
+            </div>
+
+            <div class="card card-padded col" style="gap:10px;background:var(--bg-subtle);border-style:dashed;">
+              <div class="row-between">
+                <strong class="text-sm row" style="gap:6px;">
+                  ${icon(f.has_password ? "lock" : "unlock", 16)}
+                  ${f.has_password ? "Đang bảo vệ bằng mật khẩu" : "Chưa đặt mật khẩu (ai có link đều vào được)"}
+                </strong>
+                ${
+                  f.has_password
+                    ? `<button type="button" class="btn btn-ghost btn-sm" style="color:var(--danger);" id="remove-folder-pw-btn">Gỡ mật khẩu</button>`
+                    : ""
+                }
+              </div>
+              <form id="folder-password-form" class="row" style="gap:8px;">
+                <input
+                  id="folder-pw-input"
+                  class="input"
+                  type="text"
+                  placeholder="${f.has_password ? "Nhập mật khẩu mới để đổi..." : "Đặt mật khẩu bảo vệ (vd: 123456)..."}"
+                  maxlength="64"
+                  required
+                />
+                <button type="submit" class="btn btn-secondary" id="save-folder-pw-btn">
+                  ${f.has_password ? "Đổi MK" : "Đặt MK"}
+                </button>
+              </form>
+              <span class="text-xs muted">Khi đổi mật khẩu hoặc tắt chia sẻ, mọi người dùng cũ sẽ phải nhập lại mật khẩu mới.</span>
+            </div>
+          `
+            : ""
+        }
+
+        <div class="modal-actions">
+          <button type="button" class="btn btn-secondary" data-close>Đóng</button>
+        </div>
+      `,
+      (root) => {
+        root.querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", closeModal));
+        root.querySelector("#copy-folder-url-btn")?.addEventListener("click", () => {
+          copyText(shareUrl, "Đã sao chép link chia sẻ thư mục!");
+        });
+        root.querySelector("#toggle-folder-share-btn")?.addEventListener("click", async () => {
+          try {
+            const updated = await api.updateFolder(f.id, { is_shared: !f.is_shared });
+            await refreshWorkspaceData();
+            render();
+            renderModal(updated);
+            showToast(updated.is_shared ? "Đã bật chia sẻ thư mục!" : "Đã tắt chia sẻ thư mục.", "success");
+          } catch (err) {
+            showToast(err.message, "error");
+          }
+        });
+        root.querySelector("#folder-password-form")?.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const pw = root.querySelector("#folder-pw-input").value.trim();
+          if (!pw) return;
+          try {
+            const updated = await api.updateFolder(f.id, { is_shared: true, share_password: pw });
+            await refreshWorkspaceData();
+            render();
+            renderModal(updated);
+            showToast("Đã đặt mật khẩu bảo vệ thư mục!", "success");
+          } catch (err) {
+            showToast(err.message, "error");
+          }
+        });
+        root.querySelector("#remove-folder-pw-btn")?.addEventListener("click", async () => {
+          try {
+            const updated = await api.updateFolder(f.id, { share_password: "" });
+            await refreshWorkspaceData();
+            render();
+            renderModal(updated);
+            showToast("Đã gỡ mật khẩu — ai có link đều mở được thư mục.", "info");
+          } catch (err) {
+            showToast(err.message, "error");
+          }
+        });
+      }
+    );
+  };
+  renderModal(folder);
 }
 
 async function openShareModal(quizId) {
@@ -2367,6 +2641,14 @@ function bindWorkspaceEvents() {
     })
   );
 
+  appEl.querySelectorAll('[data-action="share-folder"]').forEach((b) =>
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const f = state.folders.find((x) => x.id === b.dataset.id);
+      if (f) openShareFolderModal(f);
+    })
+  );
+
   appEl.querySelectorAll('[data-action="edit-folder"]').forEach((b) =>
     b.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -2423,6 +2705,45 @@ function bindWorkspaceEvents() {
     state.identify = await api.identify();
     setHash("");
     render();
+  });
+
+  // Shared folder unlock & clone events
+  document.getElementById("unlock-folder-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const pw = document.getElementById("unlock-folder-pw").value.trim();
+    const btn = document.getElementById("unlock-folder-btn");
+    if (!pw || !state.sharedFolderCode) return;
+    btn.disabled = true;
+    try {
+      const unlocked = await api.unlockSharedFolder(state.sharedFolderCode, pw);
+      if (unlocked.access_token) {
+        setFolderAccessToken(unlocked.access_token);
+      }
+      state.sharedFolderData = unlocked;
+      showToast(`Đã mở khóa thư mục "${unlocked.folder_name}"!`, "success");
+      render();
+    } catch (err) {
+      showToast(err.message, "error");
+      btn.disabled = false;
+    }
+  });
+
+  appEl.querySelector('[data-action="clone-shared-folder"]')?.addEventListener("click", async (e) => {
+    const code = e.currentTarget.dataset.code;
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const cloned = await api.cloneSharedFolder(code);
+      await refreshWorkspaceData();
+      state.selectedFolderId = cloned.id;
+      state.view = "dashboard";
+      setHash(`#/folder/${cloned.id}`);
+      showToast(`Đã lưu bản sao thư mục "${cloned.name}" (${cloned.quiz_count} đề) về máy bạn!`, "success");
+      render();
+    } catch (err) {
+      showToast(err.message, "error");
+      btn.disabled = false;
+    }
   });
 
   // Dashboard events

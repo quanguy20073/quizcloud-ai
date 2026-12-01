@@ -89,6 +89,8 @@ class FolderCreate(BaseModel):
 class FolderUpdate(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=80)
     color: Optional[str] = Field(default=None, max_length=20)
+    is_shared: Optional[bool] = None
+    share_password: Optional[str] = Field(default=None, max_length=64)
 
     @field_validator("name")
     @classmethod
@@ -107,8 +109,38 @@ class FolderOut(BaseModel):
     name: str
     color: str
     quiz_count: int = 0
+    is_shared: bool = False
+    share_code: Optional[str] = None
+    has_password: bool = False
     created_at: str
     updated_at: str
+
+
+class UnlockFolderRequest(BaseModel):
+    password: str = Field(..., min_length=1, max_length=64)
+
+
+class SharedFolderQuizItem(BaseModel):
+    id: str
+    title: str
+    description: str = ""
+    duration_minutes: int
+    question_count: int
+    source_files: List[str] = Field(default_factory=list)
+    created_at: str
+
+
+class SharedFolderOut(BaseModel):
+    locked: bool
+    has_password: bool
+    folder_id: Optional[str] = None
+    folder_name: str
+    folder_color: str = "#7C3AED"
+    owner_name: Optional[str] = None
+    share_code: str
+    quiz_count: int = 0
+    access_token: Optional[str] = None
+    quizzes: List[SharedFolderQuizItem] = Field(default_factory=list)
 
 
 # ---------- Blueprint & Quiz ----------

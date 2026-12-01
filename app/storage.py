@@ -49,9 +49,13 @@ class StorageBackend:
     # Folders
     def list_folders(self, user_id: str) -> List[Dict[str, Any]]: ...
     def get_folder(self, folder_id: str) -> Optional[Dict[str, Any]]: ...
+    def get_folder_by_share_code(self, share_code: str) -> Optional[Dict[str, Any]]: ...
     def create_folder(self, user_id: str, name: str, color: str = "#7C3AED") -> Dict[str, Any]: ...
     def update_folder(self, folder_id: str, user_id: str, fields: Dict[str, Any]) -> Optional[Dict[str, Any]]: ...
     def delete_folder(self, folder_id: str, user_id: str) -> bool: ...
+
+    # Quizzes by folder (for shared folder view)
+    def list_quizzes_in_folder(self, folder_id: str) -> List[Dict[str, Any]]: ...
 
     # Blueprints
     def create_blueprint(self, data: Dict[str, Any]) -> Dict[str, Any]: ...
@@ -112,10 +116,14 @@ class SQLiteStorage(StorageBackend):
                     user_id TEXT NOT NULL REFERENCES qc_users(id) ON DELETE CASCADE,
                     name TEXT NOT NULL,
                     color TEXT NOT NULL DEFAULT '#7C3AED',
+                    is_shared INTEGER NOT NULL DEFAULT 0,
+                    share_code TEXT UNIQUE,
+                    share_password_hash TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_qc_folders_user ON qc_folders(user_id);
+                CREATE INDEX IF NOT EXISTS idx_qc_folders_share ON qc_folders(share_code);
 
                 CREATE TABLE IF NOT EXISTS qc_blueprints (
                     id TEXT PRIMARY KEY,
@@ -180,6 +188,13 @@ class SQLiteStorage(StorageBackend):
             att_cols = {r["name"] for r in conn.execute("PRAGMA table_info(qc_attempts)").fetchall()}
             if "mode" not in att_cols:
                 conn.execute("ALTER TABLE qc_attempts ADD COLUMN mode TEXT NOT NULL DEFAULT 'exam'")
+            folder_cols = {r["name"] for r in conn.execute("PRAGMA table_info(qc_folders)").fetchall()}
+            if "is_shared" not in folder_cols:
+                conn.execute("ALTER TABLE qc_folders ADD COLUMN is_shared INTEGER NOT NULL DEFAULT 0")
+            if "share_code" not in folder_cols:
+                conn.execute("ALTER TABLE qc_folders ADD COLUMN share_code TEXT")
+            if "share_password_hash" not in folder_cols:
+                conn.execute("ALTER TABLE qc_folders ADD COLUMN share_password_hash TEXT")
 
     @staticmethod
     def _decode_row(row: Optional[sqlite3.Row], json_fields: tuple[str, ...] = (), bool_fields: tuple[str, ...] = ()) -> Optional[Dict[str, Any]]:
@@ -262,26 +277,50 @@ class SQLiteStorage(StorageBackend):
                 "SELECT * FROM qc_folders WHERE user_id = ? ORDER BY created_at ASC",
                 (user_id,),
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [self._decode_row(r, bool_fields=("is_shared",)) for r in rows]
 
     def get_folder(self, folder_id: str) -> Optional[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT * FROM qc_folders WHERE id = ?", (folder_id,)).fetchone()
-            return self._decode_row(row)
+            return self._decode_row(row, bool_fields=("is_shared",))
+
+    def get_folder_by_share_code(self, share_code: str) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM qc_folders WHERE share_code = ? AND is_shared = 1",
+                (share_code.strip(),),
+            ).fetchone()
+            return self._decode_row(row, bool_fields=("is_shared",))
 
     def create_folder(self, user_id: str, name: str, color: str = "#7C3AED") -> Dict[str, Any]:
         now = utc_now_iso()
         fid = str(uuid.uuid4())
         with self._lock, self._connect() as conn:
             conn.execute(
-                "INSERT INTO qc_folders (id, user_id, name, color, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO qc_folders (id, user_id, name, color, is_shared, share_code, share_password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, 0, NULL, NULL, ?, ?)",
                 (fid, user_id, name, color, now, now),
             )
-        return {"id": fid, "user_id": user_id, "name": name, "color": color, "created_at": now, "updated_at": now}
+        return {
+            "id": fid,
+            "user_id": user_id,
+            "name": name,
+            "color": color,
+            "is_shared": False,
+            "share_code": None,
+            "share_password_hash": None,
+            "created_at": now,
+            "updated_at": now,
+        }
 
     def update_folder(self, folder_id: str, user_id: str, fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        allowed = {"name", "color"}
-        updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
+        allowed = {"name", "color", "is_shared", "share_code", "share_password_hash"}
+        updates: Dict[str, Any] = {}
+        for k, v in fields.items():
+            if k in allowed:
+                if k == "is_shared":
+                    updates[k] = 1 if v else 0
+                else:
+                    updates[k] = v
         if not updates:
             return self.get_folder(folder_id)
         updates["updated_at"] = utc_now_iso()
@@ -290,12 +329,23 @@ class SQLiteStorage(StorageBackend):
         with self._lock, self._connect() as conn:
             conn.execute(f"UPDATE qc_folders SET {sets} WHERE id = ? AND user_id = ?", params)
             row = conn.execute("SELECT * FROM qc_folders WHERE id = ? AND user_id = ?", (folder_id, user_id)).fetchone()
-            return self._decode_row(row)
+            return self._decode_row(row, bool_fields=("is_shared",))
 
     def delete_folder(self, folder_id: str, user_id: str) -> bool:
         with self._lock, self._connect() as conn:
             cur = conn.execute("DELETE FROM qc_folders WHERE id = ? AND user_id = ?", (folder_id, user_id))
             return cur.rowcount > 0
+
+    def list_quizzes_in_folder(self, folder_id: str) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM qc_quizzes WHERE folder_id = ? ORDER BY created_at ASC",
+                (folder_id,),
+            ).fetchall()
+            return [
+                self._decode_row(r, json_fields=("source_files", "blueprint", "questions"), bool_fields=("is_shared",))
+                for r in rows
+            ]
 
     # --- Blueprints ---
     def create_blueprint(self, data: Dict[str, Any]) -> Dict[str, Any]:
@@ -718,6 +768,14 @@ class SupabaseStorage(StorageBackend):
         rows = self._request("GET", "qc_folders", {"id": f"eq.{folder_id}", "limit": "1"})
         return rows[0] if rows else None
 
+    def get_folder_by_share_code(self, share_code: str) -> Optional[Dict[str, Any]]:
+        rows = self._request(
+            "GET",
+            "qc_folders",
+            {"share_code": f"eq.{share_code.strip()}", "is_shared": "eq.true", "limit": "1"},
+        )
+        return rows[0] if rows else None
+
     def create_folder(self, user_id: str, name: str, color: str = "#7C3AED") -> Dict[str, Any]:
         now = utc_now_iso()
         payload = {
@@ -732,7 +790,8 @@ class SupabaseStorage(StorageBackend):
         return rows[0]
 
     def update_folder(self, folder_id: str, user_id: str, fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        payload = {k: v for k, v in fields.items() if k in {"name", "color"} and v is not None}
+        allowed = {"name", "color", "is_shared", "share_code", "share_password_hash"}
+        payload = {k: v for k, v in fields.items() if k in allowed}
         if not payload:
             return self.get_folder(folder_id)
         payload["updated_at"] = utc_now_iso()
@@ -747,6 +806,17 @@ class SupabaseStorage(StorageBackend):
     def delete_folder(self, folder_id: str, user_id: str) -> bool:
         rows = self._request("DELETE", "qc_folders", {"id": f"eq.{folder_id}", "user_id": f"eq.{user_id}"})
         return bool(rows)
+
+    def list_quizzes_in_folder(self, folder_id: str) -> List[Dict[str, Any]]:
+        return self._request(
+            "GET",
+            "qc_quizzes",
+            {
+                "folder_id": f"eq.{folder_id}",
+                "select": "id,user_id,folder_id,title,description,source_files,duration_minutes,questions,is_shared,share_code,created_at,updated_at",
+                "order": "created_at.asc",
+            },
+        )
 
     # --- Blueprints ---
     def create_blueprint(self, data: Dict[str, Any]) -> Dict[str, Any]:

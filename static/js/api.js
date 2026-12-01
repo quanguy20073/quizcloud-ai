@@ -1,6 +1,7 @@
 // API client with automatic device-token header & friendly Vietnamese error messages
 
 const TOKEN_STORAGE_KEY = "quizcloud_device_token";
+const FOLDER_ACCESS_KEY = "quizcloud_folder_access_token";
 
 export function getStoredToken() {
   try {
@@ -22,11 +23,32 @@ export function setStoredToken(token) {
   }
 }
 
+export function getFolderAccessToken() {
+  try {
+    return sessionStorage.getItem(FOLDER_ACCESS_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setFolderAccessToken(token) {
+  try {
+    if (token) sessionStorage.setItem(FOLDER_ACCESS_KEY, token);
+    else sessionStorage.removeItem(FOLDER_ACCESS_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 async function request(path, options = {}) {
   const headers = new Headers(options.headers || {});
   const token = getStoredToken();
   if (token) {
     headers.set("X-Device-Token", token);
+  }
+  const folderToken = getFolderAccessToken();
+  if (folderToken && !headers.has("X-Folder-Access-Token")) {
+    headers.set("X-Folder-Access-Token", folderToken);
   }
   if (options.body && !(options.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
@@ -154,6 +176,16 @@ export const api = {
       `/api/share/${encodeURIComponent(shareCode)}/clone${folderId ? `?folder_id=${encodeURIComponent(folderId)}` : ""}`,
       { method: "POST" }
     ),
+  getSharedFolder: (shareCode) => request(`/api/share/folder/${encodeURIComponent(shareCode)}`),
+  unlockSharedFolder: (shareCode, password) =>
+    request(`/api/share/folder/${encodeURIComponent(shareCode)}/unlock`, {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }),
+  cloneSharedFolder: (shareCode) =>
+    request(`/api/share/folder/${encodeURIComponent(shareCode)}/clone`, {
+      method: "POST",
+    }),
 
   startAttempt: (quizId, payload = {}) =>
     request(`/api/quizzes/${encodeURIComponent(quizId)}/attempts/start`, {

@@ -428,3 +428,75 @@ def test_batch_15_non_overlapping_sets_and_practice_mode(client: TestClient):
     assert resumed["answers"][q0["id"]] == q0["correct_index"]
 
 
+def test_password_protected_folder_sharing_and_cloning(client: TestClient):
+    """Verify password-protected folder sharing, token invalidation on password change, and full-folder clone."""
+    owner = client.post("/api/auth/register", json={"display_name": "Chủ Thư Mục"}).json()
+    h_owner = {"X-Device-Token": owner["device_token"]}
+    friend = client.post("/api/auth/register", json={"display_name": "Bạn Cùng Lớp"}).json()
+    h_friend = {"X-Device-Token": friend["device_token"]}
+
+    folder = client.post("/api/folders", json={"name": "Bộ đề CNXHKH Mật", "color": "#2563EB"}, headers=h_owner).json()
+    bp = client.post(f"/api/blueprints/sample?folder_id={folder['id']}", headers=h_owner).json()
+    q1 = client.post(
+        "/api/quizzes/generate",
+        json={
+            "blueprint_id": bp["id"],
+            "folder_id": folder["id"],
+            "title": "Đề số 01",
+            "duration_minutes": 15,
+            "topics": bp["topics"],
+            "use_demo": True,
+        },
+        headers=h_owner,
+    ).json()
+
+    # Enable folder sharing WITH password
+    shared = client.patch(
+        f"/api/folders/{folder['id']}",
+        json={"is_shared": True, "share_password": "cnxhkh2026"},
+        headers=h_owner,
+    ).json()
+    assert shared["is_shared"] is True
+    assert shared["has_password"] is True
+    share_code = shared["share_code"]
+    assert share_code
+
+    # 1. Locked before password -> quizzes MUST NOT leak!
+    locked_view = client.get(f"/api/share/folder/{share_code}").json()
+    assert locked_view["locked"] is True
+    assert locked_view["has_password"] is True
+    assert locked_view["quiz_count"] == 1
+    assert locked_view["quizzes"] == []
+
+    # Friend cannot access quiz inside locked folder without access token
+    assert client.get(f"/api/quizzes/{q1['id']}", headers=h_friend).status_code == 403
+
+    # 2. Wrong password rejected with 403
+    wrong = client.post(f"/api/share/folder/{share_code}/unlock", json={"password": "wrong"})
+    assert wrong.status_code == 403
+
+    # 3. Correct password unlocks and issues access token
+    unlocked = client.post(f"/api/share/folder/{share_code}/unlock", json={"password": "cnxhkh2026"}).json()
+    assert unlocked["locked"] is False
+    assert len(unlocked["quizzes"]) == 1
+    access_token = unlocked["access_token"]
+    assert access_token
+
+    # Friend can now read quiz & start attempt using X-Folder-Access-Token
+    h_friend_unlocked = {**h_friend, "X-Folder-Access-Token": access_token}
+    assert client.get(f"/api/quizzes/{q1['id']}", headers=h_friend_unlocked).status_code == 200
+    att = client.post(f"/api/quizzes/{q1['id']}/attempts/start", json={"mode": "practice"}, headers=h_friend_unlocked)
+    assert att.status_code == 200
+
+    # Friend can clone the entire shared folder into their own private workspace
+    cloned_folder = client.post(f"/api/share/folder/{share_code}/clone", headers=h_friend_unlocked).json()
+    assert cloned_folder["user_id"] == friend["user"]["id"]
+    assert cloned_folder["quiz_count"] == 1
+
+    # 4. Owner changes password -> old access_token is IMMEDIATELY invalidated!
+    client.patch(f"/api/folders/{folder['id']}", json={"share_password": "matkhauMoi99"}, headers=h_owner)
+    assert client.get(f"/api/quizzes/{q1['id']}", headers=h_friend_unlocked).status_code == 403
+    assert client.get(f"/api/share/folder/{share_code}", headers={"X-Folder-Access-Token": access_token}).json()["locked"] is True
+
+
+

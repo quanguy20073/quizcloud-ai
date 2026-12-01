@@ -22,11 +22,15 @@ create table if not exists qc_folders (
     user_id text not null references qc_users(id) on delete cascade,
     name text not null,
     color text not null default '#7C3AED',
+    is_shared boolean not null default false,
+    share_code text unique,
+    share_password_hash text,
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now()
 );
 
 create index if not exists idx_qc_folders_user_id on qc_folders (user_id);
+create index if not exists idx_qc_folders_share_code on qc_folders (share_code);
 
 create table if not exists qc_blueprints (
     id text primary key,
