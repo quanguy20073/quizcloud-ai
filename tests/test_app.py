@@ -499,4 +499,57 @@ def test_password_protected_folder_sharing_and_cloning(client: TestClient):
     assert client.get(f"/api/share/folder/{share_code}", headers={"X-Folder-Access-Token": access_token}).json()["locked"] is True
 
 
+def test_two_column_merged_options_recovery():
+    """Verify 2-column (A/C + B/D) and (A/B + C/D) merged options split cleanly while keeping author initials intact."""
+    from app.mcq_parser import StyledLine, parse_vietnamese_mcq_bank
+
+    text = """
+Chương 1: NHẬP MÔN
+Câu 1: Học thuyết về hình thái kinh tế - xã hội do ai khởi xướng?
+A. Ph. Ăngghen và V.I. Lênin C. Các Mác và Xanh Ximong
+B. Các Mác và Ph. Ăngghen D. Các Mác và V.I. Lênin
+Câu 2: Các nhà kinh tế chính trị cổ điển Anh tiêu biểu là ai?
+A. Ph. Hêghen, L. Phoiơbắc
+B. W. Petty, A. Smith, D. Ricardo
+C. Xanh Ximông, S. Phuriê
+D. Các Mác, Ph. Ăngghen
+Câu 3: Mô hình OSI có bao nhiêu tầng?
+A. 4 tầng B. 5 tầng
+C. 7 tầng D. 9 tầng
+Câu 4: Câu 1 dòng 4 đáp án?
+A. Đúng 1 B. Đúng 2 C. Đúng 3 D. Đúng 4
+Câu 5: Câu kiểm tra thêm?
+A. Một
+B. Hai
+C. Ba
+D. Bốn
+ĐÁP ÁN CHƯƠNG 1
+1.B 2.B 3.C 4.D 5.A
+"""
+    bank = parse_vietnamese_mcq_bank([StyledLine(text=l) for l in text.splitlines() if l.strip()], "Test")
+    assert bank.total_questions == 5
+    q1 = bank.questions[0]
+    assert q1["options"] == [
+        "Ph. Ăngghen và V.I. Lênin",
+        "Các Mác và Ph. Ăngghen",
+        "Các Mác và Xanh Ximong",
+        "Các Mác và V.I. Lênin",
+    ]
+    assert q1["correct_index"] == 1
+
+    # Author initials 'A. Smith, D. Ricardo' must NOT be split when all 4 options already exist
+    q2 = bank.questions[1]
+    assert len(q2["options"]) == 4
+    assert q2["options"][1] == "W. Petty, A. Smith, D. Ricardo"
+
+    q3 = bank.questions[2]
+    assert q3["options"] == ["4 tầng", "5 tầng", "7 tầng", "9 tầng"]
+    assert q3["correct_index"] == 2
+
+    q4 = bank.questions[3]
+    assert q4["options"] == ["Đúng 1", "Đúng 2", "Đúng 3", "Đúng 4"]
+    assert q4["correct_index"] == 3
+
+
+
 

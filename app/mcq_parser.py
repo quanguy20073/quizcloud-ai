@@ -68,6 +68,49 @@ def _strip_toc_count(title: str) -> str:
     return clean_vietnamese_text(cleaned)
 
 
+def _recover_merged_options(options_map: Dict[str, List[str]]) -> Dict[str, List[str]]:
+    """
+    Recover options merged onto the same line by 2-column or 4-column PDF layouts
+    (e.g. row 1: 'A. ... C. ...', row 2: 'B. ... D. ...', or 'A. ... B. ...' / 'C. ... D. ...').
+    Only splits out letters that are genuinely MISSING from options_map so initials like
+    'A. Smith, D. Ricardo' inside a normal 4-option question are never touched!
+    """
+    all_letters = ("A", "B", "C", "D")
+    if all(l in options_map for l in all_letters):
+        return options_map
+
+    # Work on joined strings for clean regex splitting
+    texts: Dict[str, str] = {k: join_wrapped_lines(v) for k, v in options_map.items()}
+
+    # Iterate multiple passes to handle 4-on-1-line (A -> B -> C -> D) as well as 2x2 grids (A/C, B/D)
+    for _ in range(4):
+        missing = [l for l in all_letters if l not in texts]
+        if not missing:
+            break
+        changed = False
+        # Try splitting each missing letter (from highest/rightmost to lowest or in order) out of an existing earlier option
+        for target in missing:
+            # Prefer splitting D out of C or B, C out of B or A, B out of A
+            candidates = [l for l in reversed(all_letters) if l in texts and l < target]
+            pattern = re.compile(rf"\s+(\*)?{target}\s*[\.\)\:]\s+")
+            for src in candidates:
+                m = pattern.search(texts[src])
+                if m and m.start() >= 2:
+                    left = texts[src][: m.start()].strip()
+                    right = texts[src][m.end() :].strip()
+                    if left and right:
+                        texts[src] = left
+                        texts[target] = right
+                        changed = True
+                        break
+            if changed:
+                break
+        if not changed:
+            break
+
+    return {k: [v] for k, v in texts.items()}
+
+
 def _split_inline_options(line: str) -> Optional[List[Tuple[str, str, bool]]]:
     """Handle single-line multi-option rows like: 'A. 4 tầng    B. 5 tầng    C. 7 tầng    D. 9 tầng'."""
     matches = list(re.finditer(r"(?:^|\s{2,}|\t)(\*)?([A-D])\s*[\.\)\:]\s+", line))
@@ -248,6 +291,8 @@ def parse_vietnamese_mcq_bank(
         nonlocal cur_q, cur_opt_letter
         if cur_q is None:
             return
+        # Recover options merged on 2-column (A/C, B/D or A/B, C/D) or 4-column rows
+        cur_q["options_map"] = _recover_merged_options(cur_q["options_map"])
         # Build ordered options list A..D
         opt_letters = sorted(cur_q["options_map"].keys())
         if len(opt_letters) >= 2:
