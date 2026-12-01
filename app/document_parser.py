@@ -296,31 +296,13 @@ def parse_uploaded_files(files: List[Tuple[str, bytes]], max_total_mb: int = 20)
                     f"'{safe_name}' ({pages} trang) là PDF dạng scan hoặc font nhúng lỗi — cần đọc trực quan bằng Gemini AI."
                 )
             else:
-                # Text layer is crisp Unicode! For small PDFs (<=25 pages & <=10MB) also attach visual PDF for Gemini;
-                # for massive PDFs (e.g. 205 pages) send clean UTF-8 text so Gemini reads cleanly without payload bloat.
-                if pages <= 25 and len(data) <= 10 * 1024 * 1024:
-                    bundle.has_binary_media = True
-                    b64 = base64.b64encode(data).decode("ascii")
-                    bundle.input_blocks.append(
-                        {
-                            "type": "text",
-                            "text": f"[Tài liệu PDF: {safe_name} ({pages} trang)]",
-                        }
-                    )
-                    bundle.input_blocks.append(
-                        {
-                            "type": "document",
-                            "data": b64,
-                            "mime_type": "application/pdf",
-                        }
-                    )
-                else:
-                    bundle.input_blocks.append(
-                        {
-                            "type": "text",
-                            "text": f"Nội dung tài liệu PDF '{safe_name}' ({pages} trang, chuẩn UTF-8 NFC):\n{pdf_text[:80000]}",
-                        }
-                    )
+                # Text layer is ALREADY crisp Unicode NFC -> send lightweight UTF-8 text instead of megabytes of base64 PDF!
+                bundle.input_blocks.append(
+                    {
+                        "type": "text",
+                        "text": f"Nội dung tài liệu PDF '{safe_name}' ({pages} trang, chuẩn UTF-8 NFC):\n{pdf_text[:60000]}",
+                    }
+                )
                 bundle.quality_notes.append(
                     f"Đã đọc trọn vẹn {pages} trang của '{safe_name}' bằng PyMuPDF chuẩn Unicode NFC."
                 )

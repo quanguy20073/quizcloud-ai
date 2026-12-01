@@ -2513,6 +2513,14 @@ function bindWorkspaceEvents() {
     if (state.uploadFiles.length === 0 || state.isAnalyzing) return;
     state.isAnalyzing = true;
     render();
+    let elapsed = 0;
+    const elapsedTimer = setInterval(() => {
+      elapsed += 1;
+      const btn = document.getElementById("analyze-btn");
+      if (btn) {
+        btn.innerHTML = `<span class="spinner spinner-sm"></span> Đang đọc tài liệu &amp; lập bố cục... (${elapsed}s)`;
+      }
+    }, 1000);
     try {
       const bp = await api.analyzeDocuments(state.uploadFiles, state.uploadFolderId, false);
       loadBlueprintIntoEditor(bp);
@@ -2527,6 +2535,7 @@ function bindWorkspaceEvents() {
         showToast(err.message, "error");
       }
     } finally {
+      clearInterval(elapsedTimer);
       state.isAnalyzing = false;
       render();
     }

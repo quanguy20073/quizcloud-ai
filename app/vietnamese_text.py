@@ -48,11 +48,9 @@ def clean_vietnamese_text(raw: str) -> str:
     if not raw:
         return ""
     text = raw
-    # Replace private-use bullet/ligature artifacts often emitted by PDF fonts
+    # Replace Wingdings/Symbol private-use bullet glyphs cleanly so they never look like font corruption
     text = (
-        text.replace("\uf0b7", "• ")
-        .replace("\uf0a7", "• ")
-        .replace("\uf0d8", "→ ")
+        text.replace("\uf0d8", "→ ")
         .replace("\ufb01", "fi")
         .replace("\ufb02", "fl")
         .replace("\u00a0", " ")
@@ -62,6 +60,7 @@ def clean_vietnamese_text(raw: str) -> str:
         .replace("\u200d", "")
         .replace("\u00ad", "")
     )
+    text = re.sub(r"[\uf000-\uf0ff]", "• ", text)
     text, _ = maybe_convert_tcvn3(text)
     text = unicodedata.normalize("NFC", text)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -102,6 +101,9 @@ def has_severe_font_corruption(text: str) -> bool:
     sample = text[:5000]
     if not sample.strip():
         return True
-    bad_chars = sample.count("\ufffd") + sum(1 for ch in sample if 0xE000 <= ord(ch) <= 0xF8FF)
+    # Only count actual replacement chars (\ufffd) or non-Wingdings private-use glyphs
+    bad_chars = sample.count("\ufffd") + sum(
+        1 for ch in sample if 0xE000 <= ord(ch) <= 0xF8FF and not (0xF000 <= ord(ch) <= 0xF0FF)
+    )
     ratio = bad_chars / max(1, len(sample))
-    return ratio > 0.015
+    return ratio > 0.025

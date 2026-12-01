@@ -32,7 +32,21 @@ async function request(path, options = {}) {
     headers.set("Content-Type", "application/json");
   }
 
-  const res = await fetch(path, { ...options, headers });
+  const timeoutMs = options.timeoutMs || 110000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  let res;
+  try {
+    res = await fetch(path, { ...options, headers, signal: controller.signal });
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new Error("Yêu cầu mất quá nhiều thời gian phản hồi (quá 110 giây). Vui lòng thử lại hoặc tách nhỏ tài liệu.");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
   const text = await res.text();
   let data = null;
   if (text) {

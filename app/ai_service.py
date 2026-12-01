@@ -14,53 +14,64 @@ from app.document_parser import ParsedDocumentBundle
 from app.vietnamese_text import clean_vietnamese_text
 
 
-BLUEPRINT_JSON_SCHEMA: Dict[str, Any] = {
+BLUEPRINT_TOPICS_SCHEMA: Dict[str, Any] = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "id": {"type": "string", "description": "Mã ngắn không dấu như topic_1, topic_2"},
+            "title": {"type": "string", "description": "Tên chủ đề/chương mục kiến thức"},
+            "description": {"type": "string", "description": "Mô tả ngắn 1 câu về phạm vi kiến thức"},
+            "key_concepts": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "3-5 khái niệm/ý trọng tâm ngắn gọn",
+            },
+            "question_count": {
+                "type": "integer",
+                "description": "Số câu hỏi trắc nghiệm gợi ý cho chủ đề này (từ 1 đến 15)",
+            },
+        },
+        "required": ["id", "title", "description", "key_concepts", "question_count"],
+    },
+}
+
+# Fast schema when PyMuPDF/python-docx already extracted clean UTF-8 text (~400 output tokens -> 2-5 seconds!)
+BLUEPRINT_FAST_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
         "document_title": {"type": "string", "description": "Tiêu đề ngắn gọn, chuẩn tiếng Việt của tài liệu"},
-        "summary": {"type": "string", "description": "Tóm tắt 2-4 câu về nội dung cốt lõi của tài liệu"},
+        "summary": {"type": "string", "description": "Tóm tắt 2-3 câu về nội dung cốt lõi"},
         "reading_quality_note": {
             "type": "string",
-            "description": "Đánh giá độ rõ nét khi đọc tài liệu (xác nhận không lỗi font, hoặc cảnh báo nếu có trang mờ)",
+            "description": "1 câu xác nhận chất lượng văn bản tiếng Việt",
         },
         "suggested_duration_minutes": {
             "type": "integer",
             "description": "Thời gian làm bài gợi ý tính bằng phút (ví dụ 10, 15, 20, 30)",
         },
-        "extracted_content": {
-            "type": "string",
-            "description": "Bản trích xuất kiến thức chuẩn xác bằng Markdown tiếng Việt sạch (đủ định nghĩa, công thức, mốc thời gian, bảng biểu, ý chính theo từng mục) để dùng sinh câu hỏi trắc nghiệm không sai sót",
-        },
-        "topics": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "id": {"type": "string", "description": "Mã ngắn không dấu như topic_1, topic_2"},
-                    "title": {"type": "string", "description": "Tên chủ đề/chương mục kiến thức"},
-                    "description": {"type": "string", "description": "Mô tả ngắn phạm vi kiến thức của chủ đề này"},
-                    "key_concepts": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "3-6 khái niệm/ý trọng tâm trong chủ đề",
-                    },
-                    "question_count": {
-                        "type": "integer",
-                        "description": "Số câu hỏi trắc nghiệm gợi ý cho chủ đề này (từ 1 đến 15)",
-                    },
-                },
-                "required": ["id", "title", "description", "key_concepts", "question_count"],
-            },
-        },
+        "topics": BLUEPRINT_TOPICS_SCHEMA,
     },
     "required": [
         "document_title",
         "summary",
         "reading_quality_note",
         "suggested_duration_minutes",
-        "extracted_content",
         "topics",
     ],
+}
+
+# Vision schema ONLY for scanned PDFs / photos where OCR distillation is needed
+BLUEPRINT_VISION_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        **BLUEPRINT_FAST_SCHEMA["properties"],
+        "extracted_content": {
+            "type": "string",
+            "description": "Tóm lược kiến thức cốt lõi bằng Markdown tiếng Việt sạch (định nghĩa, số liệu, công thức, ý chính theo từng mục — gọn trong tối đa 2500 từ để phản hồi nhanh)",
+        },
+    },
+    "required": [*BLUEPRINT_FAST_SCHEMA["required"], "extracted_content"],
 }
 
 
@@ -148,6 +159,17 @@ def _strip_option_prefix(opt: str) -> str:
     return re.sub(r"^[A-Da-d][\.\)\:\-]\s+", "", text).strip()
 
 
+def _smart_sample_for_outline(full_text: str, max_chars: int = 24000) -> str:
+    """Sample beginning, headings/middle, and end so AI sees the entire structure fast without huge token bloat."""
+    if len(full_text) <= max_chars:
+        return full_text
+    head = full_text[:10000]
+    mid_start = len(full_text) // 2 - 4000
+    mid = full_text[max(10000, mid_start) : max(10000, mid_start) + 8000]
+    tail = full_text[-6000:]
+    return f"{head}\n\n[... phần giữa tài liệu ...]\n\n{mid}\n\n[... phần cuối tài liệu ...]\n\n{tail}"
+
+
 def analyze_document_with_ai(
     bundle: ParsedDocumentBundle,
     settings: Optional[Settings] = None,
@@ -157,31 +179,51 @@ def analyze_document_with_ai(
         raise RuntimeError("Chưa cấu hình GEMINI_API_KEY.")
 
     client = genai.Client(api_key=cfg.effective_gemini_key)
+    needs_vision = bundle.needs_vision_ai or not bundle.local_text_preview.strip()
 
-    prompt_text = (
-        "Hãy phân tích toàn bộ tài liệu đính kèm bên trên.\n"
-        "Trả về JSON theo đúng schema yêu cầu:\n"
-        "- `document_title`: Tên chủ đề/môn học súc tích.\n"
-        "- `summary`: Tóm tắt 2-4 câu mạch lạc.\n"
-        "- `reading_quality_note`: Xác nhận việc nhận diện chữ/dấu tiếng Việt và lưu ý nếu có trang mờ.\n"
-        "- `extracted_content`: Trích xuất đầy đủ kiến thức quan trọng theo từng mục (Markdown sạch, giữ định nghĩa, số liệu, công thức, ví dụ).\n"
-        "- `topics`: 2 đến 7 chủ đề kiến thức logic cùng `key_concepts` và `question_count` gợi ý.\n"
-        "- `suggested_duration_minutes`: Thời gian làm bài hợp lý (phút)."
-    )
-
-    input_parts: List[Dict[str, Any]] = list(bundle.input_blocks)
-    input_parts.append({"type": "text", "text": prompt_text})
+    if needs_vision:
+        prompt_text = (
+            "Hãy đọc trực quan tài liệu/ảnh đính kèm và trả về JSON ngắn gọn theo schema:\n"
+            "- `document_title`: Tên môn học/tài liệu súc tích.\n"
+            "- `summary`: Tóm tắt 2-3 câu mạch lạc.\n"
+            "- `reading_quality_note`: 1 câu xác nhận độ rõ nét của chữ/dấu tiếng Việt.\n"
+            "- `extracted_content`: Tóm lược kiến thức quan trọng theo từng mục (Markdown sạch, định nghĩa, số liệu, công thức — súc tích dưới 2500 từ).\n"
+            "- `topics`: 2 đến 7 chủ đề kiến thức cùng `key_concepts` và `question_count` gợi ý.\n"
+            "- `suggested_duration_minutes`: Thời gian làm bài hợp lý (phút)."
+        )
+        input_parts: Any = list(bundle.input_blocks) + [{"type": "text", "text": prompt_text}]
+        schema = BLUEPRINT_VISION_SCHEMA
+        model_name = cfg.gemini_model
+        timeout_sec = 90.0
+    else:
+        # Fast path: text is ALREADY extracted cleanly in UTF-8 NFC!
+        # Ask fast model ONLY for the ~400-token Knowledge Blueprint (finishes in 2-5 seconds instead of 5 minutes!).
+        sampled_text = _smart_sample_for_outline(bundle.local_text_preview, max_chars=24000)
+        input_parts = (
+            "Hãy đọc nhanh nội dung tài liệu sau và lập Bố cục kiến thức (Knowledge Blueprint) để ra đề trắc nghiệm.\n"
+            "Trả về JSON theo đúng schema (KHÔNG cần chép lại toàn bộ văn bản):\n"
+            "- `document_title`: Tên tài liệu ngắn gọn, chuẩn tiếng Việt.\n"
+            "- `summary`: Tóm tắt 2-3 câu.\n"
+            "- `reading_quality_note`: 1 câu xác nhận văn bản rõ ràng.\n"
+            "- `topics`: 2 đến 7 chủ đề/chương mục logic kèm `key_concepts` và `question_count` gợi ý.\n"
+            "- `suggested_duration_minutes`: Thời gian thi gợi ý (phút).\n\n"
+            f"=== TÀI LIỆU ({', '.join(bundle.file_names)}) ===\n{sampled_text}"
+        )
+        schema = BLUEPRINT_FAST_SCHEMA
+        model_name = "gemini-3.5-flash-lite"
+        timeout_sec = 45.0
 
     interaction = client.interactions.create(
-        model=cfg.gemini_model,
+        model=model_name,
         input=input_parts,
         system_instruction=ANALYZE_SYSTEM_INSTRUCTION,
         response_format={
             "type": "text",
             "mime_type": "application/json",
-            "schema": BLUEPRINT_JSON_SCHEMA,
+            "schema": schema,
         },
         store=False,
+        timeout=timeout_sec,
     )
 
     parsed = _parse_json_output(interaction.output_text)
@@ -219,10 +261,16 @@ def analyze_document_with_ai(
     suggested_duration = int(parsed.get("suggested_duration_minutes") or max(10, round(total_q * 1.2)))
     suggested_duration = max(5, min(180, suggested_duration))
 
+    extracted_content = (
+        clean_vietnamese_text(str(parsed.get("extracted_content") or ""))
+        if needs_vision
+        else bundle.local_text_preview[:80000]
+    ) or bundle.local_text_preview[:80000]
+
     return {
         "document_title": clean_vietnamese_text(str(parsed.get("document_title") or bundle.file_names[0])),
         "summary": clean_vietnamese_text(str(parsed.get("summary") or "")),
-        "extracted_content": clean_vietnamese_text(str(parsed.get("extracted_content") or bundle.local_text_preview)),
+        "extracted_content": extracted_content,
         "reading_quality_note": " ".join(quality_notes),
         "topics": topics,
         "question_bank": [],
@@ -491,6 +539,7 @@ def generate_quiz_with_ai(
             "schema": QUIZ_JSON_SCHEMA,
         },
         store=False,
+        timeout=90.0,
     )
 
     parsed = _parse_json_output(interaction.output_text)

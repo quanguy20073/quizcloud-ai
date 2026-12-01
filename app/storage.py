@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -629,6 +630,8 @@ class SupabaseStorage(StorageBackend):
         if clean_key.count(".") == 2:
             self.headers["Authorization"] = f"Bearer {clean_key}"
         self._client = httpx.Client(timeout=30.0)
+        self._token_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
+        self._cache_lock = threading.Lock()
 
     def _request(
         self,
@@ -651,8 +654,17 @@ class SupabaseStorage(StorageBackend):
 
     # --- Users ---
     def get_user_by_token(self, device_token: str) -> Optional[Dict[str, Any]]:
+        now = time.monotonic()
+        with self._cache_lock:
+            cached = self._token_cache.get(device_token)
+            if cached and cached[0] > now:
+                return dict(cached[1])
         rows = self._request("GET", "qc_users", {"device_token": f"eq.{device_token}", "limit": "1"})
-        return rows[0] if rows else None
+        if rows:
+            with self._cache_lock:
+                self._token_cache[device_token] = (now + 300.0, dict(rows[0]))
+            return rows[0]
+        return None
 
     def get_user_by_id(self, user_id: str) -> Optional[Dict[str, Any]]:
         rows = self._request("GET", "qc_users", {"id": f"eq.{user_id}", "limit": "1"})
@@ -690,7 +702,13 @@ class SupabaseStorage(StorageBackend):
         payload = {k: v for k, v in fields.items() if k in allowed}
         payload["updated_at"] = utc_now_iso()
         rows = self._request("PATCH", "qc_users", {"id": f"eq.{user_id}"}, payload=payload)
-        return rows[0] if rows else None
+        if rows:
+            tok = rows[0].get("device_token")
+            if tok:
+                with self._cache_lock:
+                    self._token_cache[tok] = (time.monotonic() + 300.0, dict(rows[0]))
+            return rows[0]
+        return None
 
     # --- Folders ---
     def list_folders(self, user_id: str) -> List[Dict[str, Any]]:
