@@ -85,7 +85,8 @@ app.add_middleware(
 async def add_static_cache_headers(request: Request, call_next):
     response = await call_next(request)
     if request.url.path.startswith("/static/"):
-        response.headers["Cache-Control"] = "public, max-age=86400"
+        # Revalidate via ETag/Last-Modified so JS module updates never clash with stale browser caches
+        response.headers["Cache-Control"] = "public, no-cache"
     return response
 
 STATIC_DIR = BASE_DIR / "static"

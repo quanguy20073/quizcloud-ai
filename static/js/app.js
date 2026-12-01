@@ -1,6 +1,6 @@
-import { api, getStoredToken, setFolderAccessToken, setStoredToken } from "./api.js";
-import { icon } from "./icons.js";
-import { escapeHtml, renderRichText } from "./markdown.js";
+import { api, getStoredToken, setFolderAccessToken, setStoredToken } from "./api.js?v=8";
+import { icon } from "./icons.js?v=8";
+import { escapeHtml, renderRichText } from "./markdown.js?v=8";
 
 const FOLDER_COLORS = [
   "#7C3AED",
