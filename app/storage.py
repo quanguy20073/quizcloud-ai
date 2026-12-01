@@ -33,6 +33,9 @@ def compute_remaining_seconds(started_at: str, duration_seconds: int, status: st
     return max(0, int(round(duration_seconds - elapsed)))
 
 
+FOLDER_REFERENCE_MARKER = "__FOLDER_REFERENCE__"
+
+
 class StorageBackend:
     """Unified storage interface backed by Supabase PostgreSQL or local SQLite."""
 
@@ -57,9 +60,12 @@ class StorageBackend:
     # Quizzes by folder (for shared folder view)
     def list_quizzes_in_folder(self, folder_id: str) -> List[Dict[str, Any]]: ...
 
-    # Blueprints
+    # Blueprints & Folder Reference Textbooks
     def create_blueprint(self, data: Dict[str, Any]) -> Dict[str, Any]: ...
     def get_blueprint(self, blueprint_id: str) -> Optional[Dict[str, Any]]: ...
+    def list_folder_references(self, user_id: str, folder_id: Optional[str] = None) -> List[Dict[str, Any]]: ...
+    def get_folder_references_with_content(self, user_id: str, folder_id: str) -> List[Dict[str, Any]]: ...
+    def delete_blueprint(self, blueprint_id: str, user_id: str) -> bool: ...
 
     # Quizzes
     def list_quizzes(self, user_id: str, folder_id: Optional[str] = None) -> List[Dict[str, Any]]: ...
@@ -395,6 +401,50 @@ class SQLiteStorage(StorageBackend):
             row = conn.execute("SELECT * FROM qc_blueprints WHERE id = ?", (blueprint_id,)).fetchone()
             return self._decode_row(row, json_fields=("source_files", "topics", "question_bank"))
 
+    def list_folder_references(self, user_id: str, folder_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            if folder_id:
+                rows = conn.execute(
+                    """
+                    SELECT id, user_id, folder_id, source_files, document_title, summary,
+                           LENGTH(extracted_content) AS char_count, created_at
+                    FROM qc_blueprints
+                    WHERE user_id = ? AND folder_id = ? AND reading_quality_note = ?
+                    ORDER BY created_at DESC
+                    """,
+                    (user_id, folder_id, FOLDER_REFERENCE_MARKER),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, user_id, folder_id, source_files, document_title, summary,
+                           LENGTH(extracted_content) AS char_count, created_at
+                    FROM qc_blueprints
+                    WHERE user_id = ? AND reading_quality_note = ?
+                    ORDER BY created_at DESC
+                    """,
+                    (user_id, FOLDER_REFERENCE_MARKER),
+                ).fetchall()
+            return [self._decode_row(r, json_fields=("source_files",)) for r in rows]
+
+    def get_folder_references_with_content(self, user_id: str, folder_id: str) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, user_id, folder_id, source_files, document_title, summary, extracted_content, created_at
+                FROM qc_blueprints
+                WHERE user_id = ? AND folder_id = ? AND reading_quality_note = ?
+                ORDER BY created_at DESC
+                """,
+                (user_id, folder_id, FOLDER_REFERENCE_MARKER),
+            ).fetchall()
+            return [self._decode_row(r, json_fields=("source_files",)) for r in rows]
+
+    def delete_blueprint(self, blueprint_id: str, user_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM qc_blueprints WHERE id = ? AND user_id = ?", (blueprint_id, user_id))
+            return cur.rowcount > 0
+
     # --- Quizzes ---
     def list_quizzes(self, user_id: str, folder_id: Optional[str] = None) -> List[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
@@ -523,12 +573,14 @@ class SQLiteStorage(StorageBackend):
         return records
 
     def update_quiz(self, quiz_id: str, user_id: str, fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        allowed = {"title", "folder_id", "duration_minutes", "is_shared", "share_code", "description"}
+        allowed = {"title", "folder_id", "duration_minutes", "is_shared", "share_code", "description", "questions"}
         updates: Dict[str, Any] = {}
         for k, v in fields.items():
             if k in allowed:
                 if k == "is_shared":
                     updates[k] = 1 if v else 0
+                elif k == "questions":
+                    updates[k] = json.dumps(v, ensure_ascii=False)
                 else:
                     updates[k] = v
         if not updates:
@@ -842,6 +894,42 @@ class SupabaseStorage(StorageBackend):
         rows = self._request("GET", "qc_blueprints", {"id": f"eq.{blueprint_id}", "limit": "1"})
         return rows[0] if rows else None
 
+    def list_folder_references(self, user_id: str, folder_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        params: Dict[str, str] = {
+            "user_id": f"eq.{user_id}",
+            "reading_quality_note": f"eq.{FOLDER_REFERENCE_MARKER}",
+            "select": "id,user_id,folder_id,source_files,document_title,summary,suggested_duration_minutes,created_at",
+            "order": "created_at.desc",
+        }
+        if folder_id:
+            params["folder_id"] = f"eq.{folder_id}"
+        rows = self._request("GET", "qc_blueprints", params)
+        for r in rows:
+            # We store character count in suggested_duration_minutes for fast zero-payload listing
+            r["char_count"] = int(r.get("suggested_duration_minutes") or 0)
+        return rows
+
+    def get_folder_references_with_content(self, user_id: str, folder_id: str) -> List[Dict[str, Any]]:
+        return self._request(
+            "GET",
+            "qc_blueprints",
+            {
+                "user_id": f"eq.{user_id}",
+                "folder_id": f"eq.{folder_id}",
+                "reading_quality_note": f"eq.{FOLDER_REFERENCE_MARKER}",
+                "select": "id,user_id,folder_id,source_files,document_title,summary,extracted_content,created_at",
+                "order": "created_at.desc",
+            },
+        )
+
+    def delete_blueprint(self, blueprint_id: str, user_id: str) -> bool:
+        rows = self._request(
+            "DELETE",
+            "qc_blueprints",
+            {"id": f"eq.{blueprint_id}", "user_id": f"eq.{user_id}"},
+        )
+        return bool(rows)
+
     # --- Quizzes ---
     def list_quizzes(self, user_id: str, folder_id: Optional[str] = None) -> List[Dict[str, Any]]:
         # Omit heavy `blueprint` column on list views to keep payload fast
@@ -913,7 +1001,7 @@ class SupabaseStorage(StorageBackend):
         return payloads
 
     def update_quiz(self, quiz_id: str, user_id: str, fields: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        allowed = {"title", "folder_id", "duration_minutes", "is_shared", "share_code", "description"}
+        allowed = {"title", "folder_id", "duration_minutes", "is_shared", "share_code", "description", "questions"}
         payload = {k: v for k, v in fields.items() if k in allowed}
         if not payload:
             return self.get_quiz(quiz_id)

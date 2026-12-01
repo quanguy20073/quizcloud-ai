@@ -103,11 +103,11 @@ QUIZ_JSON_SCHEMA: Dict[str, Any] = {
                     },
                     "explanation": {
                         "type": "string",
-                        "description": "Giải thích chi tiết vì sao đáp án đúng dựa trên tài liệu",
+                        "description": "Giải thích chi tiết, chuẩn học thuật bằng Markdown (3 ý: **Vì sao đúng:** ..., **Phân tích phương án nhiễu:** ..., **Mẹo ghi nhớ:** ...). Không chỉ gọi tên chữ cái A/B/C/D mà nêu cụm từ khóa đặc trưng của từng phương án để đúng cả khi xáo trộn đáp án.",
                     },
                     "source_excerpt": {
                         "type": "string",
-                        "description": "Trích dẫn ngắn hoặc tên mục kiến thức trong tài liệu làm căn cứ",
+                        "description": "Trích dẫn ngắn hoặc tên chương/mục kiến thức trong tài liệu làm căn cứ",
                     },
                 },
                 "required": [
@@ -135,13 +135,17 @@ Nhiệm vụ của bạn là đọc thật kỹ tài liệu được cung cấp 
 4. Tuyệt đối trung thực với nội dung tài liệu, không bịa đặt thêm kiến thức bên ngoài."""
 
 
-GENERATE_SYSTEM_INSTRUCTION = """Bạn là chuyên gia ra đề thi trắc nghiệm tiếng Việt tốc độ cao, chuẩn sư phạm.
+GENERATE_SYSTEM_INSTRUCTION = """Bạn là chuyên gia ra đề thi trắc nghiệm tiếng Việt tốc độ cao, chuẩn sư phạm và học thuật.
 Quy tắc BẮT BUỘC:
 1. Bám sát 100% nội dung tài liệu nguồn, KHÔNG bịa thông tin sai lệch.
 2. Sinh ĐÚNG SỐ LƯỢNG câu hỏi cho từng `topic_id` được yêu cầu.
 3. Ngôn ngữ rõ ràng, chuẩn ngữ pháp tiếng Việt (Unicode NFC), KHÔNG ghi A./B./C./D. vào đầu phần tử trong `options`.
 4. Mỗi câu có ĐÚNG 4 phương án riêng biệt, chỉ 1 đáp án đúng, phân bổ đều vị trí đúng (0, 1, 2, 3).
-5. `explanation` viết ngắn gọn 1–2 câu súc tích chỉ rõ lý do đúng; `source_excerpt` chỉ ghi tên mục/ý căn cứ ngắn gọn (5–12 từ)."""
+5. `explanation` viết chi tiết, súc tích theo đúng 3 ý (xuống dòng bằng \\n):
+   - **Vì sao đúng:** Giải thích rõ bản chất/cơ sở kiến thức theo tài liệu (in đậm từ khóa chính).
+   - **Phân tích phương án nhiễu:** Chỉ rõ điểm sai/thiếu của các phương án còn lại (gọi bằng cụm từ khóa ngắn trong ngoặc kép, KHÔNG chỉ ghi chữ cái A/B/C/D vì đáp án có thể bị xáo trộn).
+   - **Mẹo ghi nhớ:** 1 câu chốt ngắn giúp nhớ lâu.
+6. `source_excerpt` ghi rõ tên mục/chương hoặc trích dẫn ý căn cứ trong tài liệu (8–20 từ)."""
 
 
 def _parse_json_output(raw_text: Optional[str]) -> Dict[str, Any]:
@@ -1096,3 +1100,300 @@ def demo_generate_quiz(
             )
             q_counter += 1
     return results
+
+
+# ==============================================================================
+# AI EXPLANATION ENGINE (Giải thích chi tiết từng câu & hàng loạt + RAG giáo trình)
+# ==============================================================================
+
+EXPLAIN_SINGLE_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "explanation": {
+            "type": "string",
+            "description": "Lời giải thích chi tiết bằng tiếng Việt chuẩn Markdown gồm 3 phần: **Vì sao đúng:**, **Phân tích các phương án sai:**, **Mẹo ghi nhớ:**",
+        },
+        "source_excerpt": {
+            "type": "string",
+            "description": "Căn cứ tài liệu/giáo trình cụ thể (tên chương, mục hoặc luận điểm trích dẫn ngắn)",
+        },
+    },
+    "required": ["explanation", "source_excerpt"],
+}
+
+EXPLAIN_BATCH_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "Đúng mã id của câu hỏi được cung cấp"},
+                    "explanation": {
+                        "type": "string",
+                        "description": "Lời giải thích chi tiết gồm **Vì sao đúng:**, **Phân tích các phương án sai:**, **Mẹo ghi nhớ:**",
+                    },
+                    "source_excerpt": {
+                        "type": "string",
+                        "description": "Căn cứ tài liệu/giáo trình cụ thể",
+                    },
+                },
+                "required": ["id", "explanation", "source_excerpt"],
+            },
+        }
+    },
+    "required": ["items"],
+}
+
+EXPLAIN_SYSTEM_INSTRUCTION = """Bạn là giảng viên đại học và chuyên gia luyện thi trắc nghiệm tiếng Việt có độ chính xác học thuật cực cao.
+Nhiệm vụ: Viết lời giải thích CHI TIẾT, CHÍNH XÁC, DỄ HIỂU cho các câu hỏi trắc nghiệm đã có đáp án đúng.
+
+QUY TẮC BẮT BUỘC:
+1. Bám sát đáp án đúng được cung cấp. Nếu có <GIAO_TRINH_THAM_KHAO>, BẮT BUỘC ưu tiên đối chiếu, bám sát thuật ngữ và trích dẫn luận điểm/mục kiến thức từ giáo trình tham khảo đó. Không bịa số liệu hay trích dẫn giả.
+2. Trình bày `explanation` bằng tiếng Việt chuẩn Unicode NFC theo đúng 3 phần rõ ràng (phân tách bằng xuống dòng \\n):
+   **Vì sao đúng:** Giải thích mạch lạc cơ sở lý luận/khái niệm/luật/quy tắc khiến phương án đúng chính xác (in đậm các từ khóa trọng tâm bằng **...**).
+   **Phân tích các phương án sai:** Dùng gạch đầu dòng ngắn (`- `) chỉ rõ từng phương án nhiễu sai ở chỗ nào (sai bản chất, đánh tráo khái niệm, thiếu ý, hay thừa/thu hẹp phạm vi).
+   **Mẹo ghi nhớ:** 1 câu chốt súc tích (10–25 từ) giúp người học nhớ ngay khi gặp lại.
+3. QUAN TRỌNG VỀ XÁO TRỘN ĐÁP ÁN: Khi thi, thứ tự A/B/C/D sẽ bị xáo trộn! Vì vậy TUYỆT ĐỐI KHÔNG chỉ viết "Phương án A đúng, B/C/D sai". Luôn gọi phương án bằng cụm từ khóa ngắn gọn đặc trưng trong ngoặc kép (ví dụ: `"Phát triển toàn diện..."`, `"Tập trung hạ tầng giao thông..."`).
+4. `source_excerpt`: Nếu tìm thấy trong giáo trình tham khảo, ghi rõ tên giáo trình + chương/mục/luận điểm ngắn gọn; nếu không, giữ/làm rõ căn cứ chương mục gốc của câu hỏi."""
+
+
+def is_generic_explanation(explanation: Optional[str]) -> bool:
+    """Detect whether an explanation is still a default MCQ-bank placeholder rather than detailed AI analysis."""
+    text = (explanation or "").strip()
+    if len(text) < 35:
+        return True
+    low = text.lower()
+    if low.startswith("đáp án chính xác theo bảng đáp án của tài liệu"):
+        return True
+    if low.startswith("tài liệu gốc chưa đính kèm bảng đáp án"):
+        return True
+    if "[chế độ dùng thử]" in low or "hãy thêm gemini_api_key" in low:
+        return True
+    return False
+
+
+def _format_question_for_explain(q: Dict[str, Any]) -> str:
+    options = q.get("options") or []
+    corr = int(q.get("correct_index") or 0)
+    correct_text = options[corr] if 0 <= corr < len(options) else ""
+    wrong_lines = []
+    for i, opt in enumerate(options):
+        if i != corr:
+            wrong_lines.append(f"  - Phương án nhiễu: {opt}")
+    lines = [
+        f"ID: {q.get('id', '')}",
+        f"Chủ đề/Chương: {q.get('topic_title', '')}",
+        f"Câu hỏi: {q.get('question', '')}",
+        f"Đáp án ĐÚNG (đã xác minh): {correct_text}",
+        *wrong_lines,
+    ]
+    if q.get("source_excerpt"):
+        lines.append(f"Căn cứ gốc: {q['source_excerpt']}")
+    return "\n".join(lines)
+
+
+def explain_single_question_with_ai(
+    question: Dict[str, Any],
+    reference_docs: Optional[List[Dict[str, Any]]] = None,
+    quiz_title: str = "",
+    settings: Optional[Settings] = None,
+) -> Dict[str, Any]:
+    """Generate a rich, structured, textbook-grounded explanation for a single question."""
+    from app.reference_rag import chunk_reference_documents, retrieve_passages_for_question
+
+    cfg = settings or get_settings()
+    if not cfg.is_ai_configured:
+        raise RuntimeError("Chưa cấu hình GEMINI_API_KEY. Hãy gắn API Key để sử dụng giải thích AI.")
+
+    ref_docs = reference_docs or []
+    ref_snippets = ""
+    used_ref_titles: List[str] = []
+    if ref_docs:
+        passages = chunk_reference_documents(ref_docs)
+        ref_snippets = retrieve_passages_for_question(passages, question, top_k=3, max_chars=2600)
+        if ref_snippets:
+            used_ref_titles = [str(d.get("document_title") or "Giáo trình tham khảo") for d in ref_docs]
+
+    prompt_parts = [
+        f"Môn / Bộ đề: {quiz_title}" if quiz_title else "",
+        "Hãy viết lời giải thích thật chi tiết, chính xác và dễ hiểu cho câu hỏi trắc nghiệm dưới đây:",
+        "",
+        _format_question_for_explain(question),
+    ]
+    if ref_snippets:
+        prompt_parts.extend(
+            [
+                "",
+                "<GIAO_TRINH_THAM_KHAO>",
+                ref_snippets,
+                "</GIAO_TRINH_THAM_KHAO>",
+                "Hãy đối chiếu trực tiếp với <GIAO_TRINH_THAM_KHAO> ở trên để trích dẫn đúng khái niệm, luận điểm và tên mục/chương.",
+            ]
+        )
+
+    client = genai.Client(api_key=cfg.effective_gemini_key)
+    interaction = client.interactions.create(
+        model="gemini-3.5-flash-lite",
+        input="\n".join(p for p in prompt_parts if p is not None),
+        system_instruction=EXPLAIN_SYSTEM_INSTRUCTION,
+        response_format={
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": EXPLAIN_SINGLE_SCHEMA,
+        },
+        store=False,
+        timeout=45.0,
+    )
+    parsed = _parse_json_output(interaction.output_text)
+    explanation = clean_vietnamese_text(str(parsed.get("explanation") or "")).strip()
+    source_excerpt = clean_vietnamese_text(
+        str(parsed.get("source_excerpt") or question.get("source_excerpt") or question.get("topic_title") or "")
+    ).strip()
+
+    if not explanation:
+        raise RuntimeError("AI không trả về nội dung giải thích. Vui lòng thử lại.")
+
+    return {
+        "explanation": explanation,
+        "source_excerpt": source_excerpt,
+        "used_reference_titles": used_ref_titles,
+    }
+
+
+def explain_quiz_batch_with_ai(
+    questions: List[Dict[str, Any]],
+    only_missing: bool = True,
+    reference_docs: Optional[List[Dict[str, Any]]] = None,
+    quiz_title: str = "",
+    settings: Optional[Settings] = None,
+) -> Dict[str, Any]:
+    """Generate detailed AI explanations for all (or unexplained) questions in a quiz in parallel batches."""
+    from app.reference_rag import _build_idf, chunk_reference_documents, retrieve_passages_for_batch
+
+    cfg = settings or get_settings()
+    if not cfg.is_ai_configured:
+        raise RuntimeError("Chưa cấu hình GEMINI_API_KEY. Hãy gắn API Key để tạo lời giải hàng loạt.")
+
+    target_indices: List[int] = []
+    for idx, q in enumerate(questions):
+        if only_missing and not is_generic_explanation(q.get("explanation")):
+            continue
+        target_indices.append(idx)
+
+    if not target_indices:
+        return {
+            "questions": [dict(q) for q in questions],
+            "explained_count": 0,
+            "skipped_count": len(questions),
+            "used_reference_titles": [],
+        }
+
+    ref_docs = reference_docs or []
+    passages = chunk_reference_documents(ref_docs) if ref_docs else []
+    idf_map = _build_idf(passages) if passages else {}
+    all_ref_titles = [str(d.get("document_title") or "Giáo trình tham khảo") for d in ref_docs]
+
+    # Batch size of 8 keeps every explanation rich & detailed while finishing 80 questions in ~10-15s
+    batch_size = 8
+    batches: List[List[int]] = [
+        target_indices[i : i + batch_size] for i in range(0, len(target_indices), batch_size)
+    ]
+
+    api_key = cfg.effective_gemini_key
+    used_any_ref = False
+
+    def _run_batch(idxs: List[int]) -> Dict[str, Dict[str, str]]:
+        nonlocal used_any_ref
+        batch_qs = [questions[i] for i in idxs]
+        ref_snippets = (
+            retrieve_passages_for_batch(passages, batch_qs, per_question_k=2, max_total_chars=6500, idf=idf_map)
+            if passages
+            else ""
+        )
+        if ref_snippets:
+            used_any_ref = True
+
+        blocks = [_format_question_for_explain(q) for q in batch_qs]
+        prompt_parts = [
+            f"Môn / Bộ đề: {quiz_title}" if quiz_title else "",
+            f"Hãy viết lời giải thích chi tiết, chính xác cho ĐÚNG {len(batch_qs)} câu hỏi sau và trả về đủ `items` theo đúng từng `id`:",
+            "",
+            "\n\n---\n\n".join(blocks),
+        ]
+        if ref_snippets:
+            prompt_parts.extend(
+                [
+                    "",
+                    "<GIAO_TRINH_THAM_KHAO>",
+                    ref_snippets,
+                    "</GIAO_TRINH_THAM_KHAO>",
+                    "Hãy đối chiếu trực tiếp với <GIAO_TRINH_THAM_KHAO> ở trên khi giải thích và trích dẫn tên mục/chương chính xác.",
+                ]
+            )
+
+        last_err: Optional[Exception] = None
+        for _attempt in range(2):
+            try:
+                client = genai.Client(api_key=api_key)
+                interaction = client.interactions.create(
+                    model="gemini-3.5-flash-lite",
+                    input="\n".join(p for p in prompt_parts if p is not None),
+                    system_instruction=EXPLAIN_SYSTEM_INSTRUCTION,
+                    response_format={
+                        "type": "text",
+                        "mime_type": "application/json",
+                        "schema": EXPLAIN_BATCH_SCHEMA,
+                    },
+                    store=False,
+                    timeout=65.0,
+                )
+                parsed = _parse_json_output(interaction.output_text)
+                out: Dict[str, Dict[str, str]] = {}
+                for item in parsed.get("items") or []:
+                    qid = str(item.get("id") or "").strip()
+                    expl = clean_vietnamese_text(str(item.get("explanation") or "")).strip()
+                    src = clean_vietnamese_text(str(item.get("source_excerpt") or "")).strip()
+                    if qid and expl:
+                        out[qid] = {"explanation": expl, "source_excerpt": src}
+                return out
+            except Exception as exc:
+                last_err = exc
+        if last_err:
+            raise last_err
+        return {}
+
+    merged_results: Dict[str, Dict[str, str]] = {}
+    errors: List[Exception] = []
+    max_workers = min(4, len(batches))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [pool.submit(_run_batch, b) for b in batches]
+        for fut in futures:
+            try:
+                merged_results.update(fut.result())
+            except Exception as exc:
+                errors.append(exc)
+
+    if not merged_results and errors:
+        raise RuntimeError(f"Không thể tạo lời giải AI: {errors[0]}")
+
+    updated_questions: List[Dict[str, Any]] = []
+    explained_count = 0
+    for idx, q in enumerate(questions):
+        q_copy = dict(q)
+        qid = str(q_copy.get("id") or "")
+        if qid in merged_results:
+            q_copy["explanation"] = merged_results[qid]["explanation"]
+            if merged_results[qid].get("source_excerpt"):
+                q_copy["source_excerpt"] = merged_results[qid]["source_excerpt"]
+            explained_count += 1
+        updated_questions.append(q_copy)
+
+    return {
+        "questions": updated_questions,
+        "explained_count": explained_count,
+        "skipped_count": len(questions) - len(target_indices),
+        "used_reference_titles": all_ref_titles if used_any_ref else [],
+    }
+

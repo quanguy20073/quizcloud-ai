@@ -1,6 +1,6 @@
-import { api, getStoredToken, setFolderAccessToken, setStoredToken } from "./api.js?v=9";
-import { icon } from "./icons.js?v=9";
-import { escapeHtml, renderRichText } from "./markdown.js?v=9";
+import { api, getStoredToken, setFolderAccessToken, setStoredToken } from "./api.js?v=10";
+import { icon } from "./icons.js?v=10";
+import { escapeHtml, renderRichText } from "./markdown.js?v=10";
 
 const FOLDER_COLORS = [
   "#7C3AED",
@@ -98,6 +98,10 @@ const state = {
   // Result Review
   resultData: null,
   reviewFilter: "all", // "all" | "wrong" | "correct" | "flagged"
+
+  // AI Explanation progress state (Owner-only)
+  explainingQuestionIds: {},
+  isBatchExplaining: false,
 };
 
 const appEl = document.getElementById("app");
@@ -219,6 +223,32 @@ function setHash(hash) {
 
 function isGuest() {
   return Boolean(state.user && state.user.role === "guest");
+}
+
+function isGenericExplanation(explanation) {
+  const text = String(explanation || "").trim();
+  if (text.length < 35) return true;
+  const low = text.toLowerCase();
+  if (low.startsWith("đáp án chính xác theo bảng đáp án của tài liệu")) return true;
+  if (low.startsWith("tài liệu gốc chưa đính kèm bảng đáp án")) return true;
+  if (low.includes("[chế độ dùng thử]") || low.includes("hãy thêm gemini_api_key")) return true;
+  return false;
+}
+
+function applyQuestionExplanationLocally(quizId, questionId, explanation, sourceExcerpt) {
+  const patchQuiz = (qz) => {
+    if (!qz || qz.id !== quizId || !Array.isArray(qz.questions)) return;
+    const item = qz.questions.find((x) => x.id === questionId);
+    if (item) {
+      item.explanation = explanation;
+      if (sourceExcerpt) item.source_excerpt = sourceExcerpt;
+    }
+  };
+  patchQuiz(state.activeQuiz);
+  patchQuiz(state.examQuiz);
+  if (state.resultData && state.resultData.quiz) {
+    patchQuiz(state.resultData.quiz);
+  }
 }
 
 async function refreshWorkspaceData() {
@@ -996,7 +1026,10 @@ function renderDashboard() {
       <div class="row" style="flex-wrap:wrap;">
         ${
           activeFolder
-            ? `<button class="btn ${activeFolder.is_shared ? "btn-soft" : "btn-secondary"}" data-action="share-folder" data-id="${escapeHtml(activeFolder.id)}">
+            ? `<button class="btn ${activeFolder.reference_count > 0 ? "btn-soft" : "btn-secondary"}" data-action="manage-folder-refs" data-id="${escapeHtml(activeFolder.id)}" title="Đính kèm giáo trình PDF/Word để AI trích dẫn chuẩn xác khi giải thích đáp án">
+                ${icon("bookOpen", 17)} Giáo trình tham khảo${activeFolder.reference_count > 0 ? ` (${activeFolder.reference_count})` : ""}
+              </button>
+              <button class="btn ${activeFolder.is_shared ? "btn-soft" : "btn-secondary"}" data-action="share-folder" data-id="${escapeHtml(activeFolder.id)}">
                 ${icon(activeFolder.has_password ? "lock" : "share", 17)} ${activeFolder.is_shared ? "Chia sẻ & Mật khẩu" : "Chia sẻ thư mục"}
               </button>`
             : ""
@@ -1593,6 +1626,51 @@ function renderQuizLaunchpad() {
           : ""
       }
 
+      ${(() => {
+        if (!isOwner || isGuest()) return "";
+        const totalQ = (q.questions || []).length;
+        const missingQ = (q.questions || []).filter((item) => isGenericExplanation(item.explanation)).length;
+        const detailedQ = totalQ - missingQ;
+        const folderObj = state.folders.find((f) => f.id === q.folder_id);
+        const refCount = folderObj ? Number(folderObj.reference_count || 0) : 0;
+        return `
+          <div class="ai-explain-panel">
+            <div class="row-between" style="flex-wrap:wrap;gap:10px;">
+              <div class="row" style="flex-wrap:wrap;gap:8px;">
+                <strong class="text-sm">${icon("sparkles", 15)} Lời giải chi tiết AI</strong>
+                <span class="badge ${missingQ === 0 ? "badge-success" : "badge-warning"} mono">${detailedQ}/${totalQ} câu đã có lời giải sâu</span>
+                ${
+                  refCount > 0
+                    ? `<span class="badge badge-info">${icon("bookOpen", 13)} Đối chiếu ${refCount} giáo trình tham khảo</span>`
+                    : `<span class="badge badge-neutral">Chưa gắn giáo trình tham khảo</span>`
+                }
+              </div>
+              <div class="row" style="flex-wrap:wrap;gap:8px;">
+                ${
+                  folderObj
+                    ? `<button class="btn btn-secondary btn-sm" data-action="manage-folder-refs" data-id="${escapeHtml(folderObj.id)}">
+                        ${icon("bookOpen", 14)} ${refCount > 0 ? "Quản lý giáo trình" : "Gắn giáo trình tham khảo"}
+                      </button>`
+                    : ""
+                }
+                ${
+                  missingQ > 0
+                    ? `<button class="btn btn-primary btn-sm" id="batch-explain-btn" data-action="explain-quiz-all" data-id="${escapeHtml(q.id)}" data-only-missing="1" ${state.isBatchExplaining ? "disabled" : ""}>
+                        ${state.isBatchExplaining ? `<span class="spinner spinner-sm"></span> Đang tạo lời giải AI...` : `${icon("sparkles", 14)} Tạo sẵn lời giải AI (${missingQ} câu)`}
+                      </button>`
+                    : `<button class="btn btn-soft btn-sm" id="batch-explain-btn" data-action="explain-quiz-all" data-id="${escapeHtml(q.id)}" data-only-missing="0" ${state.isBatchExplaining ? "disabled" : ""}>
+                        ${state.isBatchExplaining ? `<span class="spinner spinner-sm"></span> Đang viết lại lời giải...` : `${icon("sparkles", 14)} Viết lại toàn bộ bằng AI`}
+                      </button>`
+                }
+              </div>
+            </div>
+            <div class="text-xs muted">
+              AI phân tích rõ <strong>vì sao đúng</strong>, <strong>vì sao từng phương án nhiễu sai</strong> và <strong>mẹo ghi nhớ</strong>, sau đó lưu vĩnh viễn lên đám mây — người nhận link chia sẻ sẽ xem được ngay lập tức mà không tốn API Key của bạn.
+            </div>
+          </div>
+        `;
+      })()}
+
       ${
         activeAttempt
           ? `
@@ -1818,15 +1896,49 @@ function renderExamPlayer() {
 
         ${
           isPractice && hasAnsweredCurrent
-            ? `
-            <div class="explanation-box" style="border-left-color:${isCurrentCorrect ? "var(--success)" : "var(--danger)"};">
-              <div style="font-weight:700;margin-bottom:4px;color:${isCurrentCorrect ? "var(--success)" : "var(--danger)"};">
-                ${isCurrentCorrect ? "Chính xác! Bạn đã chọn đúng đáp án." : "Chưa chính xác! Hãy xem đáp án đúng màu xanh phía trên."}
-              </div>
-              ${currentQ.explanation ? `<div><strong>Giải thích:</strong> ${renderRichText(currentQ.explanation)}</div>` : ""}
-              ${currentQ.source_excerpt ? `<div class="text-xs muted" style="margin-top:4px;"><strong>Căn cứ tài liệu:</strong> ${escapeHtml(currentQ.source_excerpt)}</div>` : ""}
-            </div>
-          `
+            ? (() => {
+                const canUseAiExplain = !isGuest() && state.user && quiz.user_id === state.user.id;
+                const isGeneric = isGenericExplanation(currentQ.explanation);
+                const isExplainingNow = Boolean(state.explainingQuestionIds[currentQId]);
+                return `
+                <div class="explanation-box" style="border-left-color:${isCurrentCorrect ? "var(--success)" : "var(--danger)"};">
+                  <div style="font-weight:700;color:${isCurrentCorrect ? "var(--success)" : "var(--danger)"};">
+                    ${isCurrentCorrect ? "Chính xác! Bạn đã chọn đúng đáp án." : "Chưa chính xác! Hãy xem đáp án đúng màu xanh phía trên."}
+                  </div>
+                  ${
+                    currentQ.explanation
+                      ? `<div class="explanation-body">${isGeneric ? "<strong>Giải thích:</strong> " : ""}${renderRichText(currentQ.explanation)}</div>`
+                      : ""
+                  }
+                  <div class="explanation-footer">
+                    ${
+                      currentQ.source_excerpt
+                        ? `<div class="text-xs muted"><strong>Căn cứ tài liệu:</strong> ${escapeHtml(currentQ.source_excerpt)}</div>`
+                        : `<span></span>`
+                    }
+                    ${
+                      canUseAiExplain
+                        ? `<button
+                            type="button"
+                            class="btn ${isGeneric ? "btn-soft" : "btn-ghost"} btn-sm"
+                            data-action="explain-question"
+                            data-quiz-id="${escapeHtml(quiz.id)}"
+                            data-qid="${escapeHtml(currentQId)}"
+                            data-force="${isGeneric ? "0" : "1"}"
+                            ${isExplainingNow ? "disabled" : ""}
+                          >
+                            ${
+                              isExplainingNow
+                                ? `<span class="spinner spinner-sm"></span> Đang phân tích AI...`
+                                : `${icon("sparkles", 14)} ${isGeneric ? "Giải thích chi tiết bằng AI" : "Phân tích lại với AI"}`
+                            }
+                          </button>`
+                        : ""
+                    }
+                  </div>
+                </div>
+              `;
+              })()
             : ""
         }
 
@@ -2060,16 +2172,47 @@ function renderResultView() {
                         .join("")}
                     </div>
 
-                    ${
-                      q.explanation || q.source_excerpt
-                        ? `
+                    ${(() => {
+                      const canUseAiExplain = !isGuest() && state.user && quiz.user_id === state.user.id;
+                      const isGeneric = isGenericExplanation(q.explanation);
+                      const isExplainingNow = Boolean(state.explainingQuestionIds[qid]);
+                      if (!q.explanation && !q.source_excerpt && !canUseAiExplain) return "";
+                      return `
                         <div class="explanation-box">
-                          ${q.explanation ? `<div><strong>Giải thích:</strong> ${renderRichText(q.explanation)}</div>` : ""}
-                          ${q.source_excerpt ? `<div class="text-xs muted" style="margin-top:4px;"><strong>Căn cứ tài liệu:</strong> ${escapeHtml(q.source_excerpt)}</div>` : ""}
+                          ${
+                            q.explanation
+                              ? `<div class="explanation-body">${isGeneric ? "<strong>Giải thích:</strong> " : ""}${renderRichText(q.explanation)}</div>`
+                              : ""
+                          }
+                          <div class="explanation-footer">
+                            ${
+                              q.source_excerpt
+                                ? `<div class="text-xs muted"><strong>Căn cứ tài liệu:</strong> ${escapeHtml(q.source_excerpt)}</div>`
+                                : `<span></span>`
+                            }
+                            ${
+                              canUseAiExplain
+                                ? `<button
+                                    type="button"
+                                    class="btn ${isGeneric ? "btn-soft" : "btn-ghost"} btn-sm"
+                                    data-action="explain-question"
+                                    data-quiz-id="${escapeHtml(quiz.id)}"
+                                    data-qid="${escapeHtml(qid)}"
+                                    data-force="${isGeneric ? "0" : "1"}"
+                                    ${isExplainingNow ? "disabled" : ""}
+                                  >
+                                    ${
+                                      isExplainingNow
+                                        ? `<span class="spinner spinner-sm"></span> Đang phân tích AI...`
+                                        : `${icon("sparkles", 14)} ${isGeneric ? "Giải thích chi tiết bằng AI" : "Phân tích lại với AI"}`
+                                    }
+                                  </button>`
+                                : ""
+                            }
+                          </div>
                         </div>
-                      `
-                        : ""
-                    }
+                      `;
+                    })()}
                   </article>
                 `;
               })
@@ -2482,6 +2625,121 @@ function openEditQuizModal(quizSummary) {
       });
     }
   );
+}
+
+function openFolderReferencesModal(folder) {
+  const loadAndRender = async () => {
+    openModal(
+      `
+        <div class="modal-header">
+          <h3 class="modal-title">${icon("bookOpen", 18)} Giáo trình tham khảo — ${escapeHtml(folder.name)}</h3>
+          <button class="btn btn-ghost btn-icon" data-close>${icon("x", 18)}</button>
+        </div>
+        <div class="row" style="justify-content:center;padding:20px;"><span class="spinner"></span> Đang tải danh sách giáo trình...</div>
+      `,
+      (root) => root.querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", closeModal))
+    );
+
+    let refs = [];
+    try {
+      refs = await api.listFolderReferences(folder.id);
+    } catch (err) {
+      showToast(err.message, "error");
+      closeModal();
+      return;
+    }
+
+    const refListHtml =
+      refs.length === 0
+        ? `<div class="text-sm muted" style="padding:10px 12px;border:1px dashed var(--border);border-radius:var(--radius-md);">
+            Chưa có giáo trình tham khảo nào trong thư mục này. Khi bạn tải lên PDF/Word/TXT giáo trình hoặc đề cương, AI sẽ tự tìm đúng chương &amp; đoạn văn liên quan để trích dẫn chuẩn xác khi giải thích đáp án.
+          </div>`
+        : refs
+            .map(
+              (r) => `
+            <div class="file-item">
+              <div style="min-width:0;flex:1;">
+                <div style="font-weight:700;font-size:0.9rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(r.document_title)}</div>
+                <div class="text-xs muted">
+                  ${escapeHtml((r.source_files || []).join(", "))} · ~${Math.max(1, Math.round((r.char_count || 0) / 1000))}K ký tự · ${formatShortDate(r.created_at)}
+                </div>
+              </div>
+              <button type="button" class="btn btn-ghost btn-icon" style="color:var(--danger);" data-del-ref="${escapeHtml(r.id)}" title="Xóa giáo trình tham khảo">
+                ${icon("trash", 15)}
+              </button>
+            </div>
+          `
+            )
+            .join("");
+
+    openModal(
+      `
+        <div class="modal-header">
+          <h3 class="modal-title">${icon("bookOpen", 18)} Giáo trình tham khảo — ${escapeHtml(folder.name)}</h3>
+          <button class="btn btn-ghost btn-icon" data-close>${icon("x", 18)}</button>
+        </div>
+        <p class="text-sm muted" style="margin:0;">
+          Đính kèm file <strong>Giáo trình / Slide / Đề cương</strong> (PDF văn bản, Word <code>.docx</code>, TXT/MD). Khi tạo giải thích AI cho bất kỳ bộ đề nào trong thư mục này, hệ thống sẽ tự đối chiếu đúng chương mục để trích dẫn chuẩn sách.
+        </p>
+        <div class="col" style="gap:8px;max-height:220px;overflow-y:auto;">
+          ${refListHtml}
+        </div>
+        <form id="upload-ref-form" class="col" style="gap:10px;border-top:1px solid var(--border);padding-top:12px;">
+          <div class="field">
+            <label for="ref-title-input">Tên giáo trình (tùy chọn — để trống sẽ lấy theo tên file)</label>
+            <input id="ref-title-input" class="input" type="text" placeholder="VD: Giáo trình Chủ nghĩa xã hội khoa học (Bộ GD&ĐT)" maxlength="140" />
+          </div>
+          <div class="field">
+            <label for="ref-file-input">Chọn file giáo trình (PDF, DOCX, TXT, MD — tối đa 35 MB)</label>
+            <input id="ref-file-input" class="input" type="file" accept=".pdf,.docx,.txt,.md" multiple required style="padding:8px;" />
+          </div>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" data-close>Đóng</button>
+            <button type="submit" class="btn btn-primary" id="upload-ref-btn">${icon("upload", 15)} Tải lên &amp; Lưu vào thư mục</button>
+          </div>
+        </form>
+      `,
+      (root) => {
+        root.querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", closeModal));
+        root.querySelectorAll("[data-del-ref]").forEach((b) =>
+          b.addEventListener("click", async () => {
+            if (!window.confirm("Xóa giáo trình tham khảo này khỏi thư mục?")) return;
+            try {
+              await api.deleteFolderReference(folder.id, b.dataset.delRef);
+              await refreshWorkspaceData();
+              render();
+              showToast("Đã xóa giáo trình tham khảo.", "success");
+              await loadAndRender();
+            } catch (err) {
+              showToast(err.message, "error");
+            }
+          })
+        );
+        root.querySelector("#upload-ref-form").addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const fileInp = root.querySelector("#ref-file-input");
+          const titleInp = root.querySelector("#ref-title-input");
+          const btn = root.querySelector("#upload-ref-btn");
+          const files = Array.from(fileInp.files || []);
+          if (!files.length) return;
+          btn.disabled = true;
+          btn.innerHTML = `<span class="spinner spinner-sm"></span> Đang đọc &amp; lập chỉ mục...`;
+          try {
+            const uploaded = await api.uploadFolderReference(folder.id, files, titleInp.value.trim());
+            await refreshWorkspaceData();
+            render();
+            showToast(`Đã gắn giáo trình "${uploaded.document_title}" (~${Math.max(1, Math.round(uploaded.char_count / 1000))}K ký tự)!`, "success");
+            await loadAndRender();
+          } catch (err) {
+            showToast(err.message, "error");
+            btn.disabled = false;
+            btn.innerHTML = `${icon("upload", 15)} Tải lên &amp; Lưu vào thư mục`;
+          }
+        });
+      }
+    );
+  };
+  loadAndRender();
 }
 
 function openAiKeyModal(reasonMessage = "") {
@@ -3398,6 +3656,96 @@ function bindWorkspaceEvents() {
     });
     enterExamPlayer(quiz, attempt);
   });
+
+  // Owner-only: Folder Reference Textbooks & AI Explanations
+  appEl.querySelectorAll('[data-action="manage-folder-refs"]').forEach((b) =>
+    b.addEventListener("click", () => {
+      const f = state.folders.find((x) => x.id === b.dataset.id);
+      if (f) openFolderReferencesModal(f);
+    })
+  );
+
+  appEl.querySelectorAll('[data-action="explain-quiz-all"]').forEach((b) =>
+    b.addEventListener("click", async () => {
+      if (state.isBatchExplaining) return;
+      const quizId = b.dataset.id;
+      const onlyMissing = b.dataset.onlyMissing !== "0";
+      if (!onlyMissing && !window.confirm("Viết lại lời giải chi tiết AI cho toàn bộ câu hỏi trong bộ đề này?")) {
+        return;
+      }
+      state.isBatchExplaining = true;
+      render();
+      let sec = 0;
+      const timer = setInterval(() => {
+        sec += 1;
+        const btnEl = document.getElementById("batch-explain-btn");
+        if (btnEl) {
+          btnEl.innerHTML = `<span class="spinner spinner-sm"></span> Đang tạo lời giải AI... (${sec}s)`;
+        }
+      }, 1000);
+      try {
+        const res = await api.explainAllQuestions(quizId, onlyMissing);
+        if (state.activeQuiz && state.activeQuiz.id === quizId) {
+          state.activeQuiz.questions = res.questions;
+        }
+        if (state.examQuiz && state.examQuiz.id === quizId) {
+          state.examQuiz.questions = res.questions;
+        }
+        if (state.resultData && state.resultData.quiz && state.resultData.quiz.id === quizId) {
+          state.resultData.quiz.questions = res.questions;
+        }
+        const refNote =
+          res.used_reference_titles && res.used_reference_titles.length > 0
+            ? ` (có đối chiếu: ${res.used_reference_titles.join(", ")})`
+            : "";
+        showToast(
+          res.explained_count > 0
+            ? `Đã tạo xong lời giải chi tiết cho ${res.explained_count}/${res.total_questions} câu và lưu lên đám mây${refNote}!`
+            : "Tất cả câu hỏi trong bộ đề đã có lời giải chi tiết sẵn.",
+          "success"
+        );
+      } catch (err) {
+        if (err.message && err.message.includes("GEMINI_API_KEY")) {
+          openAiKeyModal(err.message);
+        } else {
+          showToast(err.message, "error");
+        }
+      } finally {
+        clearInterval(timer);
+        state.isBatchExplaining = false;
+        render();
+      }
+    })
+  );
+
+  appEl.querySelectorAll('[data-action="explain-question"]').forEach((b) =>
+    b.addEventListener("click", async () => {
+      const quizId = b.dataset.quizId;
+      const qid = b.dataset.qid;
+      const force = b.dataset.force === "1";
+      if (!quizId || !qid || state.explainingQuestionIds[qid]) return;
+      state.explainingQuestionIds[qid] = true;
+      render();
+      try {
+        const res = await api.explainQuestion(quizId, qid, force);
+        applyQuestionExplanationLocally(quizId, qid, res.explanation, res.source_excerpt);
+        const refNote =
+          res.used_reference_titles && res.used_reference_titles.length > 0
+            ? ` (đối chiếu ${res.used_reference_titles[0]})`
+            : "";
+        showToast(`Đã tạo giải thích chi tiết và lưu lên đám mây${refNote}!`, "success");
+      } catch (err) {
+        if (err.message && err.message.includes("GEMINI_API_KEY")) {
+          openAiKeyModal(err.message);
+        } else {
+          showToast(err.message, "error");
+        }
+      } finally {
+        delete state.explainingQuestionIds[qid];
+        render();
+      }
+    })
+  );
 }
 
 // ============================================================================

@@ -17,8 +17,11 @@ from app.ai_service import (
     build_blueprint_from_mcq_bank,
     demo_analyze_sample,
     demo_generate_quiz,
+    explain_quiz_batch_with_ai,
+    explain_single_question_with_ai,
     generate_batch_quizzes_with_ai,
     generate_quiz_with_ai,
+    is_generic_explanation,
     sample_batch_quizzes_from_mcq_bank,
     sample_quiz_from_mcq_bank,
 )
@@ -42,13 +45,19 @@ from app.models import (
     AttemptResultOut,
     BatchGenerateResponse,
     BlueprintOut,
+    ExplainQuestionRequest,
+    ExplainQuestionResponse,
+    ExplainQuizRequest,
+    ExplainQuizResponse,
     FolderCreate,
     FolderOut,
+    FolderReferenceOut,
     FolderUpdate,
     GenerateQuizRequest,
     IdentifyResponse,
     IpMatchedProfile,
     QuizDetail,
+    QuizQuestion,
     QuizSummary,
     QuizUpdateRequest,
     RecoverRequest,
@@ -64,7 +73,13 @@ from app.models import (
     UpdateProfileRequest,
     UserPublic,
 )
-from app.storage import StorageBackend, compute_remaining_seconds, get_storage, utc_now_iso
+from app.storage import (
+    FOLDER_REFERENCE_MARKER,
+    StorageBackend,
+    compute_remaining_seconds,
+    get_storage,
+    utc_now_iso,
+)
 
 
 app = FastAPI(
@@ -153,18 +168,32 @@ def _to_attempt_out(row: Dict[str, Any]) -> AttemptOut:
     )
 
 
-def _to_folder_out(row: Dict[str, Any], quiz_count: int = 0) -> FolderOut:
+def _to_folder_out(row: Dict[str, Any], quiz_count: int = 0, reference_count: int = 0) -> FolderOut:
     return FolderOut(
         id=row["id"],
         user_id=row["user_id"],
         name=row["name"],
         color=row.get("color", "#7C3AED"),
         quiz_count=quiz_count,
+        reference_count=reference_count,
         is_shared=bool(row.get("is_shared", False)),
         share_code=row.get("share_code"),
         has_password=bool(row.get("share_password_hash")),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+    )
+
+
+def _to_folder_ref_out(row: Dict[str, Any]) -> FolderReferenceOut:
+    char_count = int(row.get("char_count") or row.get("suggested_duration_minutes") or len(row.get("extracted_content") or ""))
+    return FolderReferenceOut(
+        id=row["id"],
+        folder_id=str(row.get("folder_id") or ""),
+        document_title=row["document_title"],
+        source_files=row.get("source_files") or [],
+        summary=row.get("summary") or "",
+        char_count=char_count,
+        created_at=row["created_at"],
     )
 
 
@@ -520,11 +549,17 @@ def list_folders(user: Dict[str, Any] = Depends(get_owner_user)) -> List[FolderO
     if not folders:
         folders = [storage.create_folder(user["id"], "Thư mục mặc định", "#7C3AED")]
     quizzes = storage.list_quizzes(user["id"])
+    refs = storage.list_folder_references(user["id"])
     counts: Dict[str, int] = {}
     for q in quizzes:
         fid = q["folder_id"]
         counts[fid] = counts.get(fid, 0) + 1
-    return [_to_folder_out(f, counts.get(f["id"], 0)) for f in folders]
+    ref_counts: Dict[str, int] = {}
+    for r in refs:
+        fid = r.get("folder_id")
+        if fid:
+            ref_counts[fid] = ref_counts.get(fid, 0) + 1
+    return [_to_folder_out(f, counts.get(f["id"], 0), ref_counts.get(f["id"], 0)) for f in folders]
 
 
 @app.post("/api/folders", response_model=FolderOut)
@@ -575,7 +610,8 @@ def update_folder(
     if not updated:
         raise HTTPException(status_code=404, detail="Không tìm thấy thư mục.")
     quizzes = storage.list_quizzes(user["id"], folder_id=folder_id)
-    return _to_folder_out(updated, len(quizzes))
+    refs = storage.list_folder_references(user["id"], folder_id=folder_id)
+    return _to_folder_out(updated, len(quizzes), len(refs))
 
 
 @app.delete("/api/folders/{folder_id}")
@@ -588,6 +624,110 @@ def delete_folder(folder_id: str, user: Dict[str, Any] = Depends(get_owner_user)
     if not ok:
         raise HTTPException(status_code=404, detail="Không tìm thấy thư mục.")
     return {"deleted": True, "id": folder_id}
+
+
+# ==============================================================================
+# Folder Reference Textbooks (Giáo trình tham khảo dùng cho RAG giải thích AI)
+# ==============================================================================
+
+@app.get("/api/folders/{folder_id}/references", response_model=List[FolderReferenceOut])
+def list_folder_references(
+    folder_id: str,
+    user: Dict[str, Any] = Depends(get_owner_user),
+) -> List[FolderReferenceOut]:
+    storage = get_storage()
+    folder = storage.get_folder(folder_id)
+    if not folder or folder["user_id"] != user["id"]:
+        raise HTTPException(status_code=404, detail="Không tìm thấy thư mục.")
+    rows = storage.list_folder_references(user["id"], folder_id=folder_id)
+    return [_to_folder_ref_out(r) for r in rows]
+
+
+@app.post("/api/folders/{folder_id}/references", response_model=FolderReferenceOut)
+async def upload_folder_reference(
+    folder_id: str,
+    files: List[UploadFile] = File(...),
+    title: Optional[str] = Form(default=None),
+    user: Dict[str, Any] = Depends(get_owner_user),
+) -> FolderReferenceOut:
+    storage = get_storage()
+    folder = storage.get_folder(folder_id)
+    if not folder or folder["user_id"] != user["id"]:
+        raise HTTPException(status_code=404, detail="Không tìm thấy thư mục.")
+    if not files:
+        raise HTTPException(status_code=400, detail="Vui lòng chọn ít nhất 1 tệp giáo trình (PDF, DOCX, TXT, MD).")
+
+    raw_files: List[tuple[str, bytes]] = []
+    total_bytes = 0
+    for f in files:
+        content = await f.read()
+        total_bytes += len(content)
+        if total_bytes > 35 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Tổng dung lượng giáo trình tham khảo tối đa 35 MB.")
+        raw_files.append((f.filename or "giao_trinh.pdf", content))
+
+    async with _UPLOAD_PARSE_SEMAPHORE:
+        try:
+            bundle = await asyncio.to_thread(parse_uploaded_files, raw_files)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        finally:
+            raw_files.clear()
+            gc.collect()
+
+    extracted = (bundle.local_text_preview or "").strip()
+    if len(extracted) < 40:
+        raise HTTPException(
+            status_code=400,
+            detail="Không trích xuất được chữ từ giáo trình (có thể là PDF dạng ảnh scan không có lớp chữ). Hãy dùng PDF văn bản, Word (.docx) hoặc TXT.",
+        )
+
+    # Cap at 600,000 chars (~250-300 pages of clean Vietnamese text) to keep Supabase/RAM fast
+    extracted = extracted[:600000]
+    doc_title = (title or "").strip() or Path(bundle.file_names[0]).stem
+    preview_summary = f"Đã trích xuất {len(extracted):,} ký tự từ {len(bundle.file_names)} tệp để AI đối chiếu khi giải thích đáp án."
+
+    saved = storage.create_blueprint(
+        {
+            "user_id": user["id"],
+            "folder_id": folder_id,
+            "source_files": bundle.file_names,
+            "document_title": doc_title,
+            "summary": preview_summary,
+            "extracted_content": extracted,
+            "reading_quality_note": FOLDER_REFERENCE_MARKER,
+            "topics": [],
+            "question_bank": [],
+            # Store char count here so Supabase lightweight list queries know length without downloading text
+            "suggested_duration_minutes": len(extracted),
+        }
+    )
+    saved["char_count"] = len(extracted)
+    return _to_folder_ref_out(saved)
+
+
+@app.delete("/api/folders/{folder_id}/references/{ref_id}")
+def delete_folder_reference(
+    folder_id: str,
+    ref_id: str,
+    user: Dict[str, Any] = Depends(get_owner_user),
+) -> Dict[str, Any]:
+    storage = get_storage()
+    folder = storage.get_folder(folder_id)
+    if not folder or folder["user_id"] != user["id"]:
+        raise HTTPException(status_code=404, detail="Không tìm thấy thư mục.")
+    bp = storage.get_blueprint(ref_id)
+    if (
+        not bp
+        or bp["user_id"] != user["id"]
+        or bp.get("folder_id") != folder_id
+        or bp.get("reading_quality_note") != FOLDER_REFERENCE_MARKER
+    ):
+        raise HTTPException(status_code=404, detail="Không tìm thấy giáo trình tham khảo này.")
+    ok = storage.delete_blueprint(ref_id, user["id"])
+    if not ok:
+        raise HTTPException(status_code=404, detail="Không thể xóa giáo trình tham khảo.")
+    return {"deleted": True, "id": ref_id}
 
 
 # ==============================================================================
@@ -918,10 +1058,11 @@ def generate_quiz(
 async def get_workspace_bundle(user: Dict[str, Any] = Depends(get_owner_user)) -> Dict[str, Any]:
     """Single-roundtrip parallel fetch of folders + quiz summaries for fast Dashboard loads."""
     storage = get_storage()
-    folders, quizzes, attempts = await asyncio.gather(
+    folders, quizzes, attempts, refs = await asyncio.gather(
         asyncio.to_thread(storage.list_folders, user["id"]),
         asyncio.to_thread(storage.list_quizzes, user["id"], None),
         asyncio.to_thread(storage.list_user_attempt_stats, user["id"]),
+        asyncio.to_thread(storage.list_folder_references, user["id"], None),
     )
     if not folders:
         folders = [await asyncio.to_thread(storage.create_folder, user["id"], "Thư mục mặc định", "#7C3AED")]
@@ -931,11 +1072,20 @@ async def get_workspace_bundle(user: Dict[str, Any] = Depends(get_owner_user)) -
         fid = q["folder_id"]
         folder_counts[fid] = folder_counts.get(fid, 0) + 1
 
+    ref_counts: Dict[str, int] = {}
+    for r in refs:
+        fid = r.get("folder_id")
+        if fid:
+            ref_counts[fid] = ref_counts.get(fid, 0) + 1
+
     by_quiz: Dict[str, List[Dict[str, Any]]] = {}
     for a in attempts:
         by_quiz.setdefault(a["quiz_id"], []).append(a)
 
-    folder_outs = [_to_folder_out(f, folder_counts.get(f["id"], 0)).model_dump() for f in folders]
+    folder_outs = [
+        _to_folder_out(f, folder_counts.get(f["id"], 0), ref_counts.get(f["id"], 0)).model_dump()
+        for f in folders
+    ]
 
     quiz_outs = []
     for q in quizzes:
@@ -1065,6 +1215,138 @@ def delete_quiz(quiz_id: str, user: Dict[str, Any] = Depends(get_owner_user)) ->
     if not ok:
         raise HTTPException(status_code=404, detail="Không tìm thấy bộ đề.")
     return {"deleted": True, "id": quiz_id}
+
+
+# ==============================================================================
+# AI Detailed Explanations (Owner-Only — Cached Permanently to Cloud)
+# ==============================================================================
+
+@app.post("/api/quizzes/{quiz_id}/questions/{question_id}/explain", response_model=ExplainQuestionResponse)
+async def explain_single_question(
+    quiz_id: str,
+    question_id: str,
+    body: Optional[ExplainQuestionRequest] = None,
+    user: Dict[str, Any] = Depends(get_owner_user),
+) -> ExplainQuestionResponse:
+    """Generate & persist a rich AI explanation for 1 question (Owner-only; guests view cached explanations)."""
+    settings = get_settings()
+    storage = get_storage(settings)
+    req = body or ExplainQuestionRequest()
+
+    quiz = await asyncio.to_thread(storage.get_quiz, quiz_id)
+    if not quiz or quiz["user_id"] != user["id"]:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bộ đề hoặc bạn không phải chủ sở hữu.")
+
+    questions = list(quiz.get("questions") or [])
+    q_idx = next((i for i, q in enumerate(questions) if str(q.get("id")) == question_id), -1)
+    if q_idx < 0:
+        raise HTTPException(status_code=404, detail="Không tìm thấy câu hỏi trong bộ đề.")
+
+    target_q = dict(questions[q_idx])
+    if not req.force and not is_generic_explanation(target_q.get("explanation")):
+        return ExplainQuestionResponse(
+            quiz_id=quiz_id,
+            question_id=question_id,
+            explanation=str(target_q.get("explanation") or ""),
+            source_excerpt=str(target_q.get("source_excerpt") or ""),
+            used_reference_titles=[],
+            cached=True,
+        )
+
+    if not settings.is_ai_configured:
+        raise HTTPException(
+            status_code=400,
+            detail="Chưa cấu hình GEMINI_API_KEY. Hãy gắn API Key ở thanh trên cùng để dùng giải thích AI.",
+        )
+
+    ref_docs = await asyncio.to_thread(storage.get_folder_references_with_content, user["id"], quiz["folder_id"])
+
+    try:
+        result = await asyncio.to_thread(
+            explain_single_question_with_ai,
+            target_q,
+            ref_docs,
+            quiz.get("title", ""),
+            settings,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Lỗi khi tạo giải thích AI: {exc}")
+
+    target_q["explanation"] = result["explanation"]
+    if result.get("source_excerpt"):
+        target_q["source_excerpt"] = result["source_excerpt"]
+    questions[q_idx] = target_q
+
+    await asyncio.to_thread(storage.update_quiz, quiz_id, user["id"], {"questions": questions})
+
+    return ExplainQuestionResponse(
+        quiz_id=quiz_id,
+        question_id=question_id,
+        explanation=target_q["explanation"],
+        source_excerpt=str(target_q.get("source_excerpt") or ""),
+        used_reference_titles=result.get("used_reference_titles") or [],
+        cached=False,
+    )
+
+
+@app.post("/api/quizzes/{quiz_id}/explain-all", response_model=ExplainQuizResponse)
+async def explain_all_questions_in_quiz(
+    quiz_id: str,
+    body: Optional[ExplainQuizRequest] = None,
+    user: Dict[str, Any] = Depends(get_owner_user),
+) -> ExplainQuizResponse:
+    """Batch-generate & persist detailed AI explanations for an entire quiz (Owner-only)."""
+    settings = get_settings()
+    storage = get_storage(settings)
+    req = body or ExplainQuizRequest()
+
+    quiz = await asyncio.to_thread(storage.get_quiz, quiz_id)
+    if not quiz or quiz["user_id"] != user["id"]:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bộ đề hoặc bạn không phải chủ sở hữu.")
+
+    if not settings.is_ai_configured:
+        raise HTTPException(
+            status_code=400,
+            detail="Chưa cấu hình GEMINI_API_KEY. Hãy gắn API Key ở thanh trên cùng để tạo lời giải AI hàng loạt.",
+        )
+
+    questions = list(quiz.get("questions") or [])
+    if not questions:
+        return ExplainQuizResponse(
+            quiz_id=quiz_id,
+            explained_count=0,
+            skipped_count=0,
+            total_questions=0,
+            used_reference_titles=[],
+            questions=[],
+        )
+
+    ref_docs = await asyncio.to_thread(storage.get_folder_references_with_content, user["id"], quiz["folder_id"])
+
+    try:
+        batch_res = await asyncio.to_thread(
+            explain_quiz_batch_with_ai,
+            questions,
+            req.only_missing,
+            ref_docs,
+            quiz.get("title", ""),
+            settings,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Lỗi khi tạo lời giải AI hàng loạt: {exc}")
+
+    updated_questions = batch_res["questions"]
+    if batch_res["explained_count"] > 0:
+        await asyncio.to_thread(storage.update_quiz, quiz_id, user["id"], {"questions": updated_questions})
+
+    return ExplainQuizResponse(
+        quiz_id=quiz_id,
+        explained_count=batch_res["explained_count"],
+        skipped_count=batch_res["skipped_count"],
+        total_questions=len(updated_questions),
+        used_reference_titles=batch_res.get("used_reference_titles") or [],
+        questions=[QuizQuestion(**q) for q in updated_questions],
+    )
 
 
 @app.get("/api/share/folder/{share_code}", response_model=SharedFolderOut)

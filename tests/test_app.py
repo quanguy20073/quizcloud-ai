@@ -719,6 +719,244 @@ def test_guest_mode_isolation_and_owner_access_code(client: TestClient, monkeypa
         get_settings.cache_clear()
 
 
+def test_reference_rag_chapter_and_vietnamese_retrieval():
+    """Verify Vietnamese textbook chunker & retriever prioritizes the matching chapter and exact concepts."""
+    from app.reference_rag import chunk_reference_documents, retrieve_passages_for_batch, retrieve_passages_for_question
+
+    textbook = """
+Chương 1: NHẬP MÔN CHỦ NGHĨA XÃ HỘI KHOA HỌC
+Chủ nghĩa xã hội khoa học ra đời vào những năm 40 của thế kỷ XIX dựa trên tiền đề kinh tế - xã hội, khoa học tự nhiên và tư tưởng lý luận.
+Ba phát minh lớn của khoa học tự nhiên là học thuyết tiến hóa, định luật bảo toàn và chuyển hóa năng lượng, học thuyết tế bào.
+
+Chương 6: VẤN ĐỀ DÂN TỘC VÀ TÔN GIÁO TRONG THỜI KỲ QUÁ ĐỘ LÊN CHỦ NGHĨA XÃ HỘI
+1. Chính sách dân tộc của Đảng và Nhà nước Việt Nam hiện nay
+Thực hiện chính sách dân tộc phát triển toàn diện về chính trị, kinh tế, văn hóa, xã hội, an ninh - quốc phòng ở các địa bàn dân tộc thiểu số, vùng biên giới, rừng núi, hải đảo.
+Tăng cường khối đại đoàn kết toàn dân tộc trên nguyên tắc bình đẳng, đoàn kết, tôn trọng và giúp nhau cùng phát triển.
+"""
+    passages = chunk_reference_documents(
+        [{"document_title": "Giáo trình CNXHKH (Bộ GD&ĐT)", "extracted_content": textbook}],
+        chunk_size=500,
+        overlap=80,
+    )
+    assert len(passages) >= 2
+
+    q_ch6 = {
+        "id": "q_9",
+        "topic_title": "Chương 6: VẤN ĐỀ DÂN TỘC VÀ TÔN GIÁO TRONG THỜI KỲ QUÁ ĐỘ",
+        "question": "Chọn phương án ĐÚNG về thực hiện chính sách dân tộc hiện nay ở Việt Nam?",
+        "options": [
+            "Phát triển toàn diện về chính trị, kinh tế, văn hóa, xã hội, an ninh – quốc phòng ở các địa bàn dân tộc thiểu số, vùng biên giới, rừng núi, hải đảo",
+            "Phát triển ở các vùng có nền kinh tế phát triển gắn với hợp tác tài chính quốc tế",
+            "Chỉ tập trung hạ tầng giao thông và du lịch",
+            "Mở rộng liên kết vùng miền núi và đồng bằng",
+        ],
+        "correct_index": 0,
+    }
+    snippet = retrieve_passages_for_question(passages, q_ch6, top_k=1)
+    assert "Chương 6" in snippet
+    assert "địa bàn dân tộc thiểu số, vùng biên giới, rừng núi, hải đảo" in snippet
+
+    batch_snippet = retrieve_passages_for_batch(passages, [q_ch6])
+    assert "Giáo trình CNXHKH" in batch_snippet
+    assert "Chương 6" in batch_snippet
+
+
+def test_folder_references_and_ai_explanations_owner_only(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    """Verify folder textbook references, single + batch AI explanations with cloud caching, and strict guest 403."""
+    import json
+    from types import SimpleNamespace
+    import app.ai_service as ai_mod
+    from app.config import get_settings
+
+    owner = client.post("/api/auth/register", json={"display_name": "Chủ Đề"}).json()
+    h_owner = {"X-Device-Token": owner["device_token"]}
+    guest = client.post("/api/auth/register", json={"display_name": "Khách Xem", "guest_mode": True}).json()
+    h_guest = {"X-Device-Token": guest["device_token"]}
+
+    folder = client.post("/api/folders", json={"name": "CNXHKH 1300", "color": "#7C3AED"}, headers=h_owner).json()
+
+    # Create a 3-question MCQ-bank quiz (default generic explanations!)
+    bank_txt = """
+Chương 6: VẤN ĐỀ DÂN TỘC VÀ TÔN GIÁO
+Câu 1: Chọn phương án ĐÚNG về thực hiện chính sách dân tộc hiện nay ở Việt Nam?
+A. Phát triển toàn diện về chính trị, kinh tế, văn hóa, xã hội, an ninh – quốc phòng ở vùng dân tộc thiểu số
+B. Chỉ phát triển du lịch biên giới
+C. Chỉ tập trung tài chính quốc tế
+D. Không đầu tư vùng hải đảo
+Câu 2: Nguyên tắc cơ bản trong giải quyết vấn đề dân tộc theo V.I. Lênin gồm mấy nội dung?
+A. 2 nội dung
+B. 3 nội dung
+C. 4 nội dung
+D. 5 nội dung
+Câu 3: Đặc trưng nổi bật của quan hệ dân tộc ở Việt Nam là gì?
+A. Phân tán hoàn toàn
+B. Cư trú xen kẽ và truyền thống đoàn kết lâu đời
+C. Không có sự chênh lệch phát triển
+D. Chỉ gồm 10 dân tộc
+Câu 4: Chính sách tôn giáo của Đảng ta hiện nay là gì?
+A. Tôn trọng quyền tự do tín ngưỡng, tôn giáo và không tín ngưỡng, tôn giáo
+B. Cấm mọi hoạt động tôn giáo
+C. Bắt buộc theo một tôn giáo duy nhất
+D. Không quản lý hoạt động tôn giáo
+Câu 5: Bản chất của tôn giáo theo quan điểm chủ nghĩa Mác - Lênin là gì?
+A. Một hình thái ý thức xã hội phản ánh hư ảo hiện thực khách quan
+B. Một học thuyết kinh tế
+C. Một tổ chức quân sự
+D. Một định luật vật lý
+ĐÁP ÁN CHƯƠNG 6
+1.A 2.B 3.B 4.A 5.A
+""".encode("utf-8")
+
+    bp = client.post(
+        "/api/blueprints/analyze",
+        files=[("files", ("cnxhkh_bank.txt", bank_txt, "text/plain"))],
+        data={"folder_id": folder["id"]},
+        headers=h_owner,
+    ).json()
+    topics = bp["topics"]
+    topics[0]["question_count"] = 3
+    quiz = client.post(
+        "/api/quizzes/generate",
+        json={
+            "blueprint_id": bp["id"],
+            "folder_id": folder["id"],
+            "title": "CNXHKH — Đề số 01",
+            "duration_minutes": 15,
+            "topics": topics,
+        },
+        headers=h_owner,
+    ).json()
+    assert len(quiz["questions"]) == 3
+    q0_id = quiz["questions"][0]["id"]
+
+    # Share folder publicly so guest can read the quiz
+    shared_folder = client.patch(
+        f"/api/folders/{folder['id']}",
+        json={"is_shared": True},
+        headers=h_owner,
+    ).json()
+    assert shared_folder["is_shared"] is True
+
+    # 1. Owner uploads a Reference Textbook into the folder
+    ref_txt = """
+Chương 6: VẤN ĐỀ DÂN TỘC VÀ TÔN GIÁO
+Chính sách dân tộc của Việt Nam là phát triển toàn diện về chính trị, kinh tế, văn hóa, xã hội, an ninh - quốc phòng ở vùng dân tộc thiểu số, biên giới, rừng núi, hải đảo.
+Cương lĩnh dân tộc của V.I. Lênin gồm 3 nội dung: các dân tộc hoàn toàn bình đẳng, được quyền tự quyết, và liên hiệp công nhân tất cả các dân tộc.
+Tôn giáo là một hình thái ý thức xã hội phản ánh hư ảo hiện thực khách quan; Đảng tôn trọng quyền tự do tín ngưỡng, tôn giáo và không tín ngưỡng, tôn giáo.
+""".encode("utf-8")
+    ref_resp = client.post(
+        f"/api/folders/{folder['id']}/references",
+        files=[("files", ("Giao_trinh_CNXHKH.txt", ref_txt, "text/plain"))],
+        data={"title": "Giáo trình CNXHKH chuẩn"},
+        headers=h_owner,
+    )
+    assert ref_resp.status_code == 200, ref_resp.text
+    ref_doc = ref_resp.json()
+    assert ref_doc["document_title"] == "Giáo trình CNXHKH chuẩn"
+    assert ref_doc["char_count"] > 100
+
+    # Workspace & folder list accurately report reference_count == 1
+    ws = client.get("/api/workspace", headers=h_owner).json()
+    f_ws = next(f for f in ws["folders"] if f["id"] == folder["id"])
+    assert f_ws["reference_count"] == 1
+
+    # 2. Guest is STRICTLY BLOCKED (403) from references & all AI explanation endpoints!
+    assert client.get(f"/api/folders/{folder['id']}/references", headers=h_guest).status_code == 403
+    assert (
+        client.post(
+            f"/api/folders/{folder['id']}/references",
+            files=[("files", ("x.txt", ref_txt, "text/plain"))],
+            headers=h_guest,
+        ).status_code
+        == 403
+    )
+    assert client.delete(f"/api/folders/{folder['id']}/references/{ref_doc['id']}", headers=h_guest).status_code == 403
+    assert client.post(f"/api/quizzes/{quiz['id']}/questions/{q0_id}/explain", headers=h_guest).status_code == 403
+    assert client.post(f"/api/quizzes/{quiz['id']}/explain-all", headers=h_guest).status_code == 403
+
+    # 3. Mock Gemini client & verify textbook RAG injection + cloud caching + batch explain
+    captured_inputs: list[str] = []
+
+    class FakeInteractions:
+        def create(self, **kwargs):
+            inp = str(kwargs.get("input") or "")
+            captured_inputs.append(inp)
+            schema = (kwargs.get("response_format") or {}).get("schema") or {}
+            if "items" in (schema.get("properties") or {}):
+                # Batch response: extract all IDs from input
+                import re
+
+                ids = re.findall(r"^ID:\s*(\S+)", inp, flags=re.MULTILINE)
+                payload = {
+                    "items": [
+                        {
+                            "id": qid,
+                            "explanation": f"**Vì sao đúng:** Theo Giáo trình CNXHKH chuẩn, nội dung câu `{qid}` bám sát lý luận Chương 6.\n**Phân tích các phương án sai:** Các phương án nhiễu đều thu hẹp hoặc sai lệch bản chất.\n**Mẹo ghi nhớ:** Gắn từ khóa cốt lõi Chương 6.",
+                            "source_excerpt": "Giáo trình CNXHKH chuẩn — Chương 6",
+                        }
+                        for qid in ids
+                    ]
+                }
+            else:
+                payload = {
+                    "explanation": "**Vì sao đúng:** Theo Giáo trình CNXHKH chuẩn, đây là nội dung cốt lõi của Chương 6.\n**Phân tích các phương án sai:** Các phương án khác phiến diện hoặc trái quan điểm giáo trình.\n**Mẹo ghi nhớ:** Ghi nhớ từ khóa trọng tâm Chương 6.",
+                    "source_excerpt": "Giáo trình CNXHKH chuẩn — Chương 6",
+                }
+            return SimpleNamespace(output_text=json.dumps(payload, ensure_ascii=False))
+
+    class FakeGenaiClient:
+        def __init__(self, api_key: str):
+            self.interactions = FakeInteractions()
+
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaTestFakeKey1234567890")
+    get_settings.cache_clear()
+    monkeypatch.setattr(ai_mod.genai, "Client", FakeGenaiClient)
+    try:
+        # 3a. Single-question AI explain uses textbook RAG & caches to DB
+        exp1 = client.post(f"/api/quizzes/{quiz['id']}/questions/{q0_id}/explain", headers=h_owner)
+        assert exp1.status_code == 200, exp1.text
+        d1 = exp1.json()
+        assert d1["cached"] is False
+        assert "**Vì sao đúng:**" in d1["explanation"]
+        assert "Giáo trình CNXHKH chuẩn" in d1["used_reference_titles"]
+        assert len(captured_inputs) == 1
+        assert "<GIAO_TRINH_THAM_KHAO>" in captured_inputs[0]
+
+        # 3b. Calling again without force returns cached=True WITHOUT calling Gemini again!
+        exp1_cached = client.post(f"/api/quizzes/{quiz['id']}/questions/{q0_id}/explain", headers=h_owner).json()
+        assert exp1_cached["cached"] is True
+        assert len(captured_inputs) == 1
+
+        # 3c. Batch explain-all (only_missing=True) skips q0 (already explained) and explains the remaining 2!
+        batch_exp = client.post(
+            f"/api/quizzes/{quiz['id']}/explain-all",
+            json={"only_missing": True},
+            headers=h_owner,
+        )
+        assert batch_exp.status_code == 200, batch_exp.text
+        bd = batch_exp.json()
+        assert bd["skipped_count"] == 1
+        assert bd["explained_count"] == 2
+        assert bd["total_questions"] == 3
+        assert "Giáo trình CNXHKH chuẩn" in bd["used_reference_titles"]
+
+        # 3d. Shared-link GUEST opening the quiz immediately sees ALL 3 pre-generated detailed explanations!
+        guest_quiz = client.get(f"/api/quizzes/{quiz['id']}", headers=h_guest)
+        assert guest_quiz.status_code == 200
+        for q in guest_quiz.json()["questions"]:
+            assert "**Vì sao đúng:**" in q["explanation"]
+            assert "Giáo trình CNXHKH chuẩn" in q["source_excerpt"]
+
+        # 3e. Owner can delete reference textbook cleanly
+        del_ref = client.delete(f"/api/folders/{folder['id']}/references/{ref_doc['id']}", headers=h_owner)
+        assert del_ref.status_code == 200
+        assert client.get(f"/api/folders/{folder['id']}/references", headers=h_owner).json() == []
+    finally:
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        get_settings.cache_clear()
+
+
+
 
 
 

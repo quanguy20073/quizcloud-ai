@@ -114,11 +114,22 @@ class FolderOut(BaseModel):
     name: str
     color: str
     quiz_count: int = 0
+    reference_count: int = 0
     is_shared: bool = False
     share_code: Optional[str] = None
     has_password: bool = False
     created_at: str
     updated_at: str
+
+
+class FolderReferenceOut(BaseModel):
+    id: str
+    folder_id: str
+    document_title: str
+    source_files: List[str] = Field(default_factory=list)
+    summary: str = ""
+    char_count: int = 0
+    created_at: str
 
 
 class UnlockFolderRequest(BaseModel):
@@ -237,6 +248,32 @@ class QuizQuestion(BaseModel):
     correct_index: int = Field(..., ge=0, le=5)
     explanation: str = ""
     source_excerpt: str = ""
+
+
+class ExplainQuestionRequest(BaseModel):
+    force: bool = False
+
+
+class ExplainQuestionResponse(BaseModel):
+    quiz_id: str
+    question_id: str
+    explanation: str
+    source_excerpt: str = ""
+    used_reference_titles: List[str] = Field(default_factory=list)
+    cached: bool = False
+
+
+class ExplainQuizRequest(BaseModel):
+    only_missing: bool = True
+
+
+class ExplainQuizResponse(BaseModel):
+    quiz_id: str
+    explained_count: int
+    skipped_count: int
+    total_questions: int
+    used_reference_titles: List[str] = Field(default_factory=list)
+    questions: List[QuizQuestion] = Field(default_factory=list)
 
 
 class QuizSummary(BaseModel):

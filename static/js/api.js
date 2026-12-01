@@ -135,6 +135,23 @@ export const api = {
     request(`/api/folders/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
+  listFolderReferences: (folderId) =>
+    request(`/api/folders/${encodeURIComponent(folderId)}/references`),
+  uploadFolderReference: (folderId, files, title = "") => {
+    const fd = new FormData();
+    for (const f of files) {
+      fd.append("files", f);
+    }
+    if (title) fd.append("title", title);
+    return request(`/api/folders/${encodeURIComponent(folderId)}/references`, {
+      method: "POST",
+      body: fd,
+    });
+  },
+  deleteFolderReference: (folderId, refId) =>
+    request(`/api/folders/${encodeURIComponent(folderId)}/references/${encodeURIComponent(refId)}`, {
+      method: "DELETE",
+    }),
 
   analyzeDocuments: (files, folderId, useDemo = false) => {
     const fd = new FormData();
@@ -172,6 +189,16 @@ export const api = {
   deleteQuiz: (id) =>
     request(`/api/quizzes/${encodeURIComponent(id)}`, {
       method: "DELETE",
+    }),
+  explainQuestion: (quizId, questionId, force = false) =>
+    request(`/api/quizzes/${encodeURIComponent(quizId)}/questions/${encodeURIComponent(questionId)}/explain`, {
+      method: "POST",
+      body: JSON.stringify({ force: Boolean(force) }),
+    }),
+  explainAllQuestions: (quizId, onlyMissing = true) =>
+    request(`/api/quizzes/${encodeURIComponent(quizId)}/explain-all`, {
+      method: "POST",
+      body: JSON.stringify({ only_missing: Boolean(onlyMissing) }),
     }),
 
   getSharedQuiz: (shareCode) => request(`/api/share/${encodeURIComponent(shareCode)}`),
