@@ -1180,6 +1180,128 @@ def test_add_existing_and_new_quizzes_into_existing_folder(client: TestClient):
     assert len(client.get(f"/api/quizzes?folder_id={src_folder['id']}", headers=h_owner).json()) == 1
 
 
+def test_recent_score_history_and_mistakes_bank_mastery(client: TestClient):
+    """Verify recent scores on every quiz card (owner & guest) + cross-quiz mistakes aggregation & mastery."""
+    owner = client.post("/api/auth/register", json={"display_name": "Học Viên A"}).json()
+    h_owner = {"X-Device-Token": owner["device_token"]}
+    guest = client.post("/api/auth/register", json={"display_name": "Khách Ôn Thi", "guest_mode": True}).json()
+    h_guest = {"X-Device-Token": guest["device_token"]}
+
+    folder = client.post("/api/folders", json={"name": "Bộ Đề Ôn Tập", "color": "#7C3AED"}, headers=h_owner).json()
+    bp = client.post(f"/api/blueprints/sample?folder_id={folder['id']}", headers=h_owner).json()
+
+    q1 = client.post(
+        "/api/quizzes/generate",
+        json={
+            "blueprint_id": bp["id"],
+            "folder_id": folder["id"],
+            "title": "Đề 01",
+            "duration_minutes": 10,
+            "topics": bp["topics"],
+            "use_demo": True,
+        },
+        headers=h_owner,
+    ).json()
+    q2 = client.post(
+        "/api/quizzes/generate",
+        json={
+            "blueprint_id": bp["id"],
+            "folder_id": folder["id"],
+            "title": "Đề 02",
+            "duration_minutes": 10,
+            "topics": bp["topics"],
+            "use_demo": True,
+        },
+        headers=h_owner,
+    ).json()
+
+    # Share folder publicly (no password) & mark q1 Free Access so we can verify Guest scores too
+    client.patch(f"/api/quizzes/{q1['id']}", json={"is_shared": True}, headers=h_owner)
+    sf = client.patch(f"/api/folders/{folder['id']}", json={"is_shared": True}, headers=h_owner).json()
+
+    # 1. Owner takes Đề 01 TWICE: attempt 1 gets 1 right (rest wrong), attempt 2 gets all right EXCEPT first 2 questions
+    att1 = client.post(f"/api/quizzes/{q1['id']}/attempts/start", json={"mode": "exam", "force_new": True}, headers=h_owner).json()
+    ans1 = {}
+    for i, item in enumerate(q1["questions"]):
+        ans1[item["id"]] = item["correct_index"] if i == 0 else (item["correct_index"] + 1) % len(item["options"])
+    client.post(f"/api/attempts/{att1['id']}/submit", json={"answers": ans1, "flagged": []}, headers=h_owner)
+
+    att2 = client.post(f"/api/quizzes/{q1['id']}/attempts/start", json={"mode": "exam", "force_new": True}, headers=h_owner).json()
+    ans2 = {}
+    for i, item in enumerate(q1["questions"]):
+        ans2[item["id"]] = (item["correct_index"] + 1) % len(item["options"]) if i < 2 else item["correct_index"]
+    sub2 = client.post(f"/api/attempts/{att2['id']}/submit", json={"answers": ans2, "flagged": []}, headers=h_owner).json()
+
+    # Owner also practices Đề 02 (in-progress!) and gets 1 question wrong
+    att_p = client.post(f"/api/quizzes/{q2['id']}/attempts/start", json={"mode": "practice", "force_new": True}, headers=h_owner).json()
+    q2_first = q2["questions"][0]
+    wrong_opt_q2 = (q2_first["correct_index"] + 1) % len(q2_first["options"])
+    client.patch(
+        f"/api/attempts/{att_p['id']}/progress",
+        json={"answers": {q2_first["id"]: wrong_opt_q2}, "flagged": []},
+        headers=h_owner,
+    )
+
+    # Verify Owner's /api/workspace shows latest_score & recent_scores (newest first!) on Đề 01
+    ws = client.get("/api/workspace", headers=h_owner).json()
+    q1_ws = next(x for x in ws["quizzes"] if x["id"] == q1["id"])
+    assert q1_ws["attempt_count"] == 2
+    assert q1_ws["latest_score_percent"] == sub2["attempt"]["score_percent"]
+    assert q1_ws["latest_score_correct"] == len(q1["questions"]) - 2
+    assert len(q1_ws["recent_scores"]) == 2
+    assert q1_ws["recent_scores"][0]["attempt_id"] == att2["id"]
+    assert q1_ws["recent_scores"][1]["attempt_id"] == att1["id"]
+
+    # 2. Check Mistakes Bank for the folder:
+    # - From Đề 01: questions 0 & 1 are still_wrong (missed in att2), remaining questions were missed in att1 then corrected in att2 (mastered!)
+    # - From Đề 02: q2_first is still_wrong (from in-progress practice!)
+    mistakes = client.get(f"/api/mistakes?folder_id={folder['id']}", headers=h_owner).json()
+    assert mistakes["total_still_wrong"] == 3
+    assert mistakes["quiz_count_with_mistakes"] == 2
+    assert mistakes["mastered_count"] == len(q1["questions"]) - 2
+
+    # 3. Owner submits Mistake Drill answering ALL 3 still_wrong questions correctly -> all clear to 0 still_wrong!
+    drill_answers = [
+        {"quiz_id": it["quiz_id"], "question_id": it["question_id"], "chosen_index": it["correct_index"]}
+        for it in mistakes["items"]
+        if it["still_wrong"]
+    ]
+    drill_res = client.post("/api/mistakes/submit-review", json={"answers": drill_answers}, headers=h_owner)
+    assert drill_res.status_code == 200, drill_res.text
+    assert drill_res.json()["score_percent"] == 100.0
+    assert drill_res.json()["mastered_now"] == 3
+
+    # Re-check Mistakes Bank -> 0 still_wrong!
+    mistakes_after = client.get(f"/api/mistakes?folder_id={folder['id']}", headers=h_owner).json()
+    assert mistakes_after["total_still_wrong"] == 0
+    assert mistakes_after["mastered_count"] == mistakes["total_all_wrong"]
+
+    # Confirm mistake_review drill did NOT pollute Đề 01's attempt_count or latest_score!
+    ws_after = client.get("/api/workspace", headers=h_owner).json()
+    q1_after = next(x for x in ws_after["quizzes"] if x["id"] == q1["id"])
+    assert q1_after["attempt_count"] == 2
+    assert q1_after["latest_score_percent"] == sub2["attempt"]["score_percent"]
+
+    # 4. Guest takes Đề 01 -> sees personal recent scores on Shared Folder & Public Catalog + personal Mistakes Bank!
+    g_att = client.post(f"/api/quizzes/{q1['id']}/attempts/start", json={"mode": "exam"}, headers=h_guest).json()
+    g_ans = {q1["questions"][0]["id"]: q1["questions"][0]["correct_index"]}
+    client.post(f"/api/attempts/{g_att['id']}/submit", json={"answers": g_ans, "flagged": []}, headers=h_guest)
+
+    sf_guest = client.get(f"/api/share/folder/{sf['share_code']}", headers=h_guest).json()
+    q1_sf = next(x for x in sf_guest["quizzes"] if x["id"] == q1["id"])
+    assert q1_sf["attempt_count"] == 1
+    assert len(q1_sf["recent_scores"]) == 1
+
+    cat_guest = client.get("/api/public/catalog", headers=h_guest).json()
+    q1_cat = next(x for x in cat_guest["free_quizzes"] if x["id"] == q1["id"])
+    assert q1_cat["attempt_count"] == 1
+    assert q1_cat["latest_score_correct"] == 1
+
+    g_mistakes = client.get(f"/api/mistakes?share_code={sf['share_code']}", headers=h_guest).json()
+    assert g_mistakes["total_still_wrong"] == len(q1["questions"]) - 1
+
+
+
 
 
 

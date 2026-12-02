@@ -1,6 +1,6 @@
-import { api, getStoredToken, setFolderAccessToken, setStoredToken } from "./api.js?v=12";
-import { icon } from "./icons.js?v=12";
-import { escapeHtml, renderRichText } from "./markdown.js?v=12";
+import { api, getStoredToken, setFolderAccessToken, setStoredToken } from "./api.js?v=13";
+import { icon } from "./icons.js?v=13";
+import { escapeHtml, renderRichText } from "./markdown.js?v=13";
 
 const FOLDER_COLORS = [
   "#7C3AED",
@@ -107,6 +107,14 @@ const state = {
   // AI Explanation progress state (Owner-only)
   explainingQuestionIds: {},
   isBatchExplaining: false,
+
+  // Mistakes Bank (Tổng hợp & Làm lại câu sai)
+  mistakesData: null,
+  mistakesScope: {}, // { folderId, shareCode, quizId }
+  mistakesFilter: "still_wrong", // "still_wrong" | "all" | "mastered"
+  mistakesQuizFilter: "",
+  mistakesShuffle: true,
+  mistakesLoading: false,
 };
 
 const appEl = document.getElementById("app");
@@ -201,6 +209,59 @@ function formatShortDate(iso) {
   } catch {
     return "";
   }
+}
+
+function formatCompactDate(iso) {
+  if (!iso) return "";
+  try {
+    const d = new Date(iso);
+    return d.toLocaleDateString("vi-VN", { day: "2-digit", month: "2-digit" });
+  } catch {
+    return "";
+  }
+}
+
+function renderQuizScoreHistoryStrip(q) {
+  const recents = Array.isArray(q.recent_scores) ? q.recent_scores : [];
+  if (recents.length === 0) return "";
+  const latest = recents[0];
+  const latestCls = latest.score_percent >= 80 ? "high" : latest.score_percent >= 50 ? "mid" : "low";
+  const latestColor =
+    latestCls === "high" ? "var(--success)" : latestCls === "mid" ? "var(--warning)" : "var(--danger)";
+
+  return `
+    <div class="score-history-strip">
+      <div class="score-history-top">
+        <span>
+          Gần nhất: <strong class="mono" style="color:${latestColor};">${latest.score_correct}/${latest.score_total} (${latest.score_percent}%)</strong>
+        </span>
+        <span class="text-xs muted">
+          ${q.attempt_count > 1 && q.best_score_percent !== null ? `Cao nhất: <strong class="mono">${q.best_score_percent}%</strong> · ${q.attempt_count} lần` : `${q.attempt_count || recents.length} lần làm`}
+        </span>
+      </div>
+      <div class="score-history-pills" title="Bấm vào từng điểm để xem lại chi tiết bài làm">
+        ${recents
+          .map((r, idx) => {
+            const cls = r.score_percent >= 80 ? "high" : r.score_percent >= 50 ? "mid" : "low";
+            const dt = formatCompactDate(r.submitted_at);
+            const fullDt = formatShortDate(r.submitted_at);
+            const modeLabel = r.mode === "practice" ? "Ôn luyện" : "Thi thử";
+            return `
+              <button
+                type="button"
+                class="score-pill ${cls}"
+                data-action="view-result"
+                data-aid="${escapeHtml(r.attempt_id)}"
+                title="${idx === 0 ? "Lần gần nhất · " : ""}${modeLabel}: ${r.score_correct}/${r.score_total} (${r.score_percent}%) · ${escapeHtml(fullDt)} — bấm để xem lại"
+              >
+                ${r.score_percent}%${dt ? `<span style="opacity:0.75;font-weight:500;">·${dt}</span>` : ""}
+              </button>
+            `;
+          })
+          .join("")}
+      </div>
+    </div>
+  `;
 }
 
 function getInitials(name) {
@@ -311,6 +372,10 @@ async function restoreFromRoute() {
   try {
     if (route === "free") {
       await openFreeAccessPortal();
+      return;
+    }
+    if (route === "mistakes") {
+      await openMistakesView(state.sharedFolderCode ? { shareCode: state.sharedFolderCode } : {});
       return;
     }
     if (route === "shared-folder" && param) {
@@ -490,6 +555,100 @@ async function openFreeAccessPortal() {
   render();
 }
 
+async function openMistakesView(scope = {}) {
+  clearExamTimer();
+  state.sidebarOpen = false;
+  state.mistakesScope = scope || {};
+  state.mistakesFilter = "still_wrong";
+  state.mistakesQuizFilter = "";
+  state.mistakesLoading = true;
+  state.view = "mistakes";
+  setHash("#/mistakes");
+  render();
+  try {
+    state.mistakesData = await api.getMistakes(state.mistakesScope);
+  } catch (err) {
+    showToast(err.message, "error");
+    state.mistakesData = {
+      scope_label: "Tổng hợp câu sai",
+      total_still_wrong: 0,
+      total_all_wrong: 0,
+      mastered_count: 0,
+      quiz_count_with_mistakes: 0,
+      by_quiz: [],
+      items: [],
+    };
+  } finally {
+    state.mistakesLoading = false;
+    if (state.view === "mistakes") render();
+  }
+}
+
+function startMistakeDrill(items, mode = "practice") {
+  if (!items || items.length === 0) {
+    showToast("Không có câu sai nào để làm lại trong bộ lọc hiện tại.", "info");
+    return;
+  }
+  const shuffle = Boolean(state.mistakesShuffle);
+  const questions = items.map((it) => ({
+    id: it.uid,
+    _quiz_id: it.quiz_id,
+    _question_id: it.question_id,
+    _quiz_title: it.quiz_title,
+    topic_id: it.topic_id || "topic_1",
+    topic_title: `${it.quiz_title} · ${it.topic_title}`,
+    difficulty: it.difficulty || "medium",
+    question: it.question,
+    options: [...(it.options || [])],
+    correct_index: Number(it.correct_index),
+    explanation: it.explanation || "",
+    source_excerpt: it.source_excerpt || "",
+  }));
+
+  const qOrder = questions.map((q) => q.id);
+  if (shuffle) {
+    for (let i = qOrder.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [qOrder[i], qOrder[j]] = [qOrder[j], qOrder[i]];
+    }
+  }
+  const optionOrders = {};
+  for (const q of questions) {
+    const idxs = q.options.map((_, i) => i);
+    if (shuffle) {
+      for (let i = idxs.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [idxs[i], idxs[j]] = [idxs[j], idxs[i]];
+      }
+    }
+    optionOrders[q.id] = idxs;
+  }
+
+  const durationSec = mode === "practice" ? 0 : Math.max(120, Math.min(7200, questions.length * 45));
+  const drillQuiz = {
+    id: "mistake-drill",
+    user_id: state.user ? state.user.id : "",
+    is_mistake_drill: true,
+    title: `Ôn tập ${questions.length} câu sai${state.mistakesData && state.mistakesData.scope_label ? ` — ${state.mistakesData.scope_label}` : ""}`,
+    duration_minutes: Math.max(2, Math.round(durationSec / 60)),
+    questions,
+  };
+  const drillAttempt = {
+    id: `drill_${Date.now()}`,
+    quiz_id: "mistake-drill",
+    is_mistake_drill: true,
+    mode,
+    status: "in_progress",
+    question_order: qOrder,
+    option_orders: optionOrders,
+    answers: {},
+    flagged: [],
+    duration_seconds: durationSec,
+    remaining_seconds: mode === "practice" ? 999999 : durationSec,
+  };
+  enterExamPlayer(drillQuiz, drillAttempt);
+}
+
 async function openAttemptResult(attemptId) {
   clearExamTimer();
   const data = await api.getAttemptResult(attemptId);
@@ -569,6 +728,7 @@ function render() {
   if (isGuest()) {
     let guestMain = "";
     if (state.view === "free-access") guestMain = renderFreeAccessView();
+    else if (state.view === "mistakes") guestMain = renderMistakesView();
     else if (state.view === "shared-folder") guestMain = renderSharedFolderView();
     else if (state.view === "quiz") guestMain = renderQuizLaunchpad();
     else if (state.view === "exam") guestMain = renderExamPlayer();
@@ -590,6 +750,11 @@ function render() {
             ${
               hasPublicCatalog && state.view !== "free-access"
                 ? `<button type="button" class="btn btn-ghost btn-sm" data-action="go-free-access">${icon("sparkles", 14)} Thư viện Miễn phí</button>`
+                : ""
+            }
+            ${
+              state.view !== "mistakes"
+                ? `<button type="button" class="btn btn-ghost btn-sm" data-action="open-mistakes" data-scope-share="${escapeHtml(state.sharedFolderCode || "")}">${icon("xCircle", 14)} Tổng hợp câu sai</button>`
                 : ""
             }
           </div>
@@ -617,6 +782,7 @@ function render() {
   let mainHtml = "";
 
   if (state.view === "dashboard") mainHtml = renderDashboard();
+  else if (state.view === "mistakes") mainHtml = renderMistakesView();
   else if (state.view === "create") mainHtml = renderCreateStep1();
   else if (state.view === "blueprint") mainHtml = renderBlueprintEditor();
   else if (state.view === "quiz") mainHtml = renderQuizLaunchpad();
@@ -692,10 +858,12 @@ function renderFreeAccessView() {
                     }
                     <span class="badge badge-primary">${q.question_count} câu</span>
                     <span class="badge badge-neutral">${icon("clock", 12)} ${q.duration_minutes} phút</span>
+                    ${q.has_active_attempt ? `<span class="badge badge-warning">Đang làm dở</span>` : ""}
                   </div>
+                  ${renderQuizScoreHistoryStrip(q)}
                   <div class="quiz-card-footer">
                     <button class="btn btn-primary btn-sm" data-action="open-quiz" data-id="${escapeHtml(q.id)}">
-                      ${icon("play", 15)} Làm thử miễn phí
+                      ${icon("play", 15)} ${q.has_active_attempt ? "Tiếp tục làm" : "Làm thử miễn phí"}
                     </button>
                   </div>
                 </article>
@@ -753,6 +921,197 @@ function renderFreeAccessView() {
           </section>
         `
           : ""
+      }
+    </div>
+  `;
+}
+
+function getFilteredMistakeItems() {
+  const data = state.mistakesData;
+  if (!data || !Array.isArray(data.items)) return [];
+  return data.items.filter((it) => {
+    if (state.mistakesFilter === "still_wrong" && !it.still_wrong) return false;
+    if (state.mistakesFilter === "mastered" && it.still_wrong) return false;
+    if (state.mistakesQuizFilter && it.quiz_id !== state.mistakesQuizFilter) return false;
+    return true;
+  });
+}
+
+function renderMistakesView() {
+  const data = state.mistakesData;
+  const backBtn = isGuest()
+    ? state.sharedFolderCode
+      ? `<button class="btn btn-ghost btn-sm" data-action="back-shared-folder">${icon("arrowLeft", 16)} Về thư mục được chia sẻ</button>`
+      : `<button class="btn btn-ghost btn-sm" data-action="go-free-access">${icon("arrowLeft", 16)} Về Thư viện Miễn phí</button>`
+    : `<button class="btn btn-ghost btn-sm" data-action="go-home">${icon("arrowLeft", 16)} Về thư mục</button>`;
+
+  if (state.mistakesLoading || !data) {
+    return `
+      <div class="row-between">${backBtn}</div>
+      <div class="card card-padded row" style="justify-content:center;padding:48px;gap:12px;">
+        <span class="spinner"></span>
+        <span>Đang tổng hợp danh sách câu sai của bạn...</span>
+      </div>
+    `;
+  }
+
+  const filtered = getFilteredMistakeItems();
+  const stillWrongFiltered = filtered.filter((it) => it.still_wrong);
+  const drillPool = stillWrongFiltered.length > 0 ? stillWrongFiltered : filtered;
+
+  return `
+    <div class="col" style="gap:20px;">
+      <div class="row-between">
+        ${backBtn}
+        ${
+          state.mistakesScope && (state.mistakesScope.folderId || state.mistakesScope.quizId || state.mistakesScope.shareCode)
+            ? `<button class="btn btn-ghost btn-sm" data-action="open-mistakes">Xem câu sai trên tất cả các đề</button>`
+            : ""
+        }
+      </div>
+
+      <div class="page-header">
+        <div>
+          <div class="row" style="margin-bottom:6px;flex-wrap:wrap;">
+            <span class="badge badge-danger">${icon("xCircle", 13)} Đang còn sai: ${data.total_still_wrong} câu</span>
+            <span class="badge badge-success">${icon("checkCircle", 13)} Đã khắc phục: ${data.mastered_count} câu</span>
+            <span class="badge badge-neutral">Tổng từng sai: ${data.total_all_wrong} câu · ${data.quiz_count_with_mistakes} bộ đề</span>
+          </div>
+          <h1 class="page-title">Tổng hợp &amp; Làm lại những câu sai</h1>
+          <p class="page-subtitle">
+            Phạm vi: <strong>${escapeHtml(data.scope_label)}</strong>. Khi bạn làm lại đúng một câu sai, câu đó sẽ tự động chuyển sang trạng thái <strong>Đã khắc phục</strong>.
+          </p>
+        </div>
+      </div>
+
+      ${
+        data.total_all_wrong === 0
+          ? `
+          <div class="empty-state">
+            <div class="empty-icon" style="color:var(--success);">${icon("checkCircle", 28)}</div>
+            <h2 style="margin:0;font-size:1.15rem;">Chưa có câu sai nào trong phạm vi này!</h2>
+            <p class="muted text-sm" style="max-width:460px;margin:0;">
+              Hãy làm bài ở chế độ <strong>Thi thử</strong> hoặc <strong>Ôn luyện nhanh</strong> — mọi câu làm sai sẽ tự động được tổng hợp tại đây để bạn ôn lại tập trung.
+            </p>
+          </div>
+        `
+          : `
+          <!-- Retake Action Card -->
+          <div class="card card-padded col" style="gap:14px;">
+            <div class="row-between" style="flex-wrap:wrap;gap:12px;">
+              <div class="col" style="gap:4px;">
+                <strong style="font-size:1.02rem;">
+                  ${
+                    filtered.length > 0
+                      ? `Sẵn sàng làm lại ${filtered.length} câu đang hiển thị`
+                      : "Không có câu nào trong bộ lọc hiện tại"
+                  }
+                </strong>
+                <label class="row text-xs muted" style="cursor:pointer;">
+                  <input type="checkbox" id="mistakes-shuffle-opt" ${state.mistakesShuffle ? "checked" : ""} style="width:15px;height:15px;accent-color:var(--primary);" />
+                  Xáo trộn thứ tự câu hỏi và đáp án A/B/C/D khi làm lại
+                </label>
+              </div>
+              <div class="row" style="flex-wrap:wrap;gap:8px;">
+                <button class="btn btn-primary" data-action="start-mistakes-practice" ${drillPool.length === 0 ? "disabled" : ""}>
+                  ${icon("sparkles", 16)} Ôn luyện lại ngay (${filtered.length} câu)
+                </button>
+                <button class="btn btn-secondary" data-action="start-mistakes-exam" ${drillPool.length === 0 ? "disabled" : ""}>
+                  ${icon("clock", 16)} Thi thử tính giờ (${filtered.length} câu)
+                </button>
+              </div>
+            </div>
+
+            <div class="row-between" style="flex-wrap:wrap;gap:10px;border-top:1px solid var(--border);padding-top:12px;">
+              <div class="preset-row">
+                ${[
+                  ["still_wrong", `Đang còn sai (${data.total_still_wrong})`],
+                  ["all", `Tất cả từng sai (${data.total_all_wrong})`],
+                  ["mastered", `Đã khắc phục (${data.mastered_count})`],
+                ]
+                  .map(
+                    ([k, label]) =>
+                      `<button type="button" class="preset-chip ${state.mistakesFilter === k ? "active" : ""}" data-action="mistakes-filter" data-filter="${k}">${label}</button>`
+                  )
+                  .join("")}
+              </div>
+              ${
+                (data.by_quiz || []).length > 1
+                  ? `
+                  <select id="mistakes-quiz-select" class="select" style="max-width:280px;min-height:36px;padding:4px 10px;">
+                    <option value="">Tất cả bộ đề (${data.by_quiz.length} đề)</option>
+                    ${data.by_quiz
+                      .map(
+                        (g) =>
+                          `<option value="${escapeHtml(g.quiz_id)}" ${state.mistakesQuizFilter === g.quiz_id ? "selected" : ""}>${escapeHtml(g.quiz_title)} (còn sai ${g.still_wrong_count}/${g.total_wrong_count})</option>`
+                      )
+                      .join("")}
+                  </select>
+                `
+                  : ""
+              }
+            </div>
+          </div>
+
+          <!-- Mistake Study Sheet -->
+          ${
+            filtered.length === 0
+              ? `<div class="card card-padded muted text-sm">Tuyệt vời! Bạn không còn câu sai nào trong bộ lọc này. Hãy chuyển sang tab <strong>Đã khắc phục</strong> hoặc <strong>Tất cả từng sai</strong> nếu muốn ôn lại.</div>`
+              : `
+              <section class="col" style="gap:14px;">
+                ${filtered
+                  .map(
+                    (it, idx) => `
+                  <article class="card card-padded col review-card" style="gap:12px;">
+                    <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+                      <div class="row" style="flex-wrap:wrap;gap:6px;">
+                        <span class="badge ${it.still_wrong ? "badge-danger" : "badge-success"}">
+                          ${icon(it.still_wrong ? "xCircle" : "checkCircle", 13)}
+                          Câu ${idx + 1}: ${it.still_wrong ? `Đang sai (${it.wrong_count} lần)` : `Đã khắc phục (từng sai ${it.wrong_count} lần)`}
+                        </span>
+                        <span class="badge badge-primary">${escapeHtml(it.quiz_title)}</span>
+                        <span class="badge badge-neutral">${escapeHtml(it.topic_title)}</span>
+                      </div>
+                    </div>
+
+                    <div style="font-weight:700;font-size:1rem;">${renderRichText(it.question)}</div>
+
+                    <div class="col" style="gap:8px;">
+                      ${(it.options || [])
+                        .map((opt, oIdx) => {
+                          const isRight = oIdx === Number(it.correct_index);
+                          const isLastWrong = it.last_chosen_index !== null && Number(it.last_chosen_index) === oIdx && !isRight;
+                          const cls = isRight ? "correct" : isLastWrong ? "wrong" : "";
+                          return `
+                            <div class="review-option ${cls}">
+                              <span class="option-letter">${LETTERS[oIdx] || oIdx + 1}</span>
+                              <span style="flex:1;">${renderRichText(opt)}</span>
+                              ${isRight ? `<span class="badge badge-success">Đáp án đúng</span>` : ""}
+                              ${isLastWrong ? `<span class="badge badge-danger">Đã chọn nhầm</span>` : ""}
+                            </div>
+                          `;
+                        })
+                        .join("")}
+                    </div>
+
+                    ${
+                      it.explanation || it.source_excerpt
+                        ? `
+                        <div class="explanation-box">
+                          ${it.explanation ? `<div class="explanation-body">${renderRichText(it.explanation)}</div>` : ""}
+                          ${it.source_excerpt ? `<div class="text-xs muted"><strong>Căn cứ tài liệu:</strong> ${escapeHtml(it.source_excerpt)}</div>` : ""}
+                        </div>
+                      `
+                        : ""
+                    }
+                  </article>
+                `
+                  )
+                  .join("")}
+              </section>
+            `
+          }
+        `
       }
     </div>
   `;
@@ -1101,6 +1460,12 @@ function renderSidebar() {
               </span>
               <span class="folder-count">${totalQuizzes}</span>
             </button>
+            <button class="folder-item ${state.view === "mistakes" ? "active" : ""}" data-action="open-mistakes">
+              <span class="folder-item-left">
+                <span style="color:var(--danger);display:inline-flex;">${icon("xCircle", 16)}</span>
+                <span class="folder-name-text">Tổng hợp câu sai</span>
+              </span>
+            </button>
             ${state.folders
               .map(
                 (f) => `
@@ -1260,14 +1625,10 @@ function renderDashboardQuizListHtml() {
                   }
                   <span class="badge badge-primary">${q.question_count} câu</span>
                   <span class="badge badge-neutral">${icon("clock", 12)} ${q.duration_minutes} phút</span>
-                  ${
-                    q.has_active_attempt
-                      ? `<span class="badge badge-warning">Đang làm dở</span>`
-                      : q.best_score_percent !== null
-                      ? `<span class="badge badge-success">Cao nhất: ${q.best_score_percent}%</span>`
-                      : ""
-                  }
+                  ${q.has_active_attempt ? `<span class="badge badge-warning">Đang làm dở</span>` : ""}
                 </div>
+
+                ${renderQuizScoreHistoryStrip(q)}
 
                 ${
                   q.source_files && q.source_files.length
@@ -1318,13 +1679,19 @@ function renderDashboard() {
             ? `<button class="btn btn-primary" data-action="add-quizzes-to-folder" data-id="${escapeHtml(activeFolder.id)}" title="Chọn nhanh các đề có sẵn từ thư mục khác hoặc tạo thêm đề mới vào thư mục này">
                 ${icon("plus", 17)} Bổ sung đề
               </button>
+              <button class="btn btn-secondary" data-action="open-mistakes" data-scope-folder="${escapeHtml(activeFolder.id)}" title="Tổng hợp và làm lại các câu đã làm sai trong thư mục này">
+                ${icon("xCircle", 17)} Câu sai thư mục
+              </button>
               <button class="btn ${activeFolder.reference_count > 0 ? "btn-soft" : "btn-secondary"}" data-action="manage-folder-refs" data-id="${escapeHtml(activeFolder.id)}" title="Đính kèm giáo trình PDF/Word để AI trích dẫn chuẩn xác khi giải thích đáp án">
                 ${icon("bookOpen", 17)} Giáo trình tham khảo${activeFolder.reference_count > 0 ? ` (${activeFolder.reference_count})` : ""}
               </button>
               <button class="btn ${activeFolder.is_shared ? "btn-soft" : "btn-secondary"}" data-action="share-folder" data-id="${escapeHtml(activeFolder.id)}">
                 ${icon(activeFolder.has_password ? "lock" : "share", 17)} ${activeFolder.is_shared ? "Chia sẻ & Mật khẩu" : "Chia sẻ thư mục"}
               </button>`
-            : `<button class="btn btn-secondary" data-action="new-folder">
+            : `<button class="btn btn-secondary" data-action="open-mistakes">
+                ${icon("xCircle", 17)} Tổng hợp câu sai
+              </button>
+              <button class="btn btn-secondary" data-action="new-folder">
                 ${icon("folderPlus", 17)} Thư mục mới
               </button>
               <button class="btn btn-primary" data-action="go-create">
@@ -1956,10 +2323,17 @@ function renderQuizLaunchpad() {
           }
         </div>
 
-        <div class="row" style="margin-top:6px;">
+        <div class="row" style="margin-top:6px;flex-wrap:wrap;">
           <button class="btn btn-primary btn-lg" data-action="start-new-exam">
             ${icon("play", 18)} ${state.launchOpts.mode === "practice" ? "Bắt đầu Ôn luyện nhanh" : activeAttempt ? "Bắt đầu lượt thi thử mới" : "Bắt đầu làm bài thi"}
           </button>
+          ${
+            submitted.length > 0 || activeAttempt
+              ? `<button class="btn btn-soft btn-lg" data-action="open-mistakes" data-scope-quiz="${escapeHtml(q.id)}">
+                  ${icon("xCircle", 17)} Tổng hợp &amp; làm lại câu sai đề này
+                </button>`
+              : ""
+          }
         </div>
       </div>
     </div>
@@ -2072,7 +2446,7 @@ function renderExamQuestionCardInner() {
     ${
       isPractice && hasAnsweredCurrent
         ? (() => {
-            const canUseAiExplain = !isGuest() && state.user && quiz.user_id === state.user.id;
+            const canUseAiExplain = !isGuest() && !quiz.is_mistake_drill && state.user && quiz.user_id === state.user.id;
             const isGeneric = isGenericExplanation(currentQ.explanation);
             const isExplainingNow = Boolean(state.explainingQuestionIds[currentQId]);
             return `
@@ -2287,11 +2661,15 @@ function renderResultView() {
     return true;
   });
 
+  const isDrill = Boolean(quiz && quiz.is_mistake_drill);
+
   return `
     <div class="row-between">
-      <button class="btn btn-ghost btn-sm" data-action="open-quiz" data-id="${escapeHtml(quiz.id)}">
-        ${icon("arrowLeft", 16)} Về trang bộ đề
-      </button>
+      ${
+        isDrill
+          ? `<button class="btn btn-ghost btn-sm" data-action="back-to-mistakes">${icon("arrowLeft", 16)} Về Tổng hợp câu sai</button>`
+          : `<button class="btn btn-ghost btn-sm" data-action="open-quiz" data-id="${escapeHtml(quiz.id)}">${icon("arrowLeft", 16)} Về trang bộ đề</button>`
+      }
       ${
         isGuest()
           ? state.sharedFolderCode
@@ -2309,22 +2687,43 @@ function renderResultView() {
       <div class="col" style="gap:10px;">
         <div>
           <h1 class="page-title" style="font-size:1.35rem;">${escapeHtml(quiz.title)}</h1>
-          <p class="page-subtitle">${verdict}</p>
+          <p class="page-subtitle">
+            ${
+              isDrill
+                ? `Bạn đã khắc phục đúng ${attempt.score_correct}/${attempt.score_total} câu sai trong lượt ôn tập này!`
+                : verdict
+            }
+          </p>
         </div>
         <div class="row" style="flex-wrap:wrap;">
-          <button class="btn btn-primary" data-action="retake-all" data-qid="${escapeHtml(quiz.id)}">
-            ${icon("clock", 16)} Thi thử lại
-          </button>
-          <button class="btn btn-secondary" data-action="retake-practice" data-qid="${escapeHtml(quiz.id)}">
-            ${icon("sparkles", 16)} Ôn luyện nhanh lại
-          </button>
-          <button class="btn btn-secondary" data-action="retake-shuffle" data-qid="${escapeHtml(quiz.id)}">
-            ${icon("shuffle", 16)} Trộn câu &amp; thi lại
-          </button>
           ${
-            wrongIds.length > 0
-              ? `<button class="btn btn-soft" data-action="retake-wrong" data-qid="${escapeHtml(quiz.id)}">${icon("alert", 16)} Ôn nhanh ${wrongIds.length} câu sai</button>`
-              : ""
+            isDrill
+              ? `
+              <button class="btn btn-primary" data-action="back-to-mistakes">
+                ${icon("checkCircle", 16)} Xem lại danh sách câu sai còn lại
+              </button>
+              ${
+                wrongIds.length > 0
+                  ? `<button class="btn btn-soft" data-action="retake-drill-wrong">${icon("alert", 16)} Làm lại ngay ${wrongIds.length} câu vẫn sai</button>`
+                  : ""
+              }
+            `
+              : `
+              <button class="btn btn-primary" data-action="retake-all" data-qid="${escapeHtml(quiz.id)}">
+                ${icon("clock", 16)} Thi thử lại
+              </button>
+              <button class="btn btn-secondary" data-action="retake-practice" data-qid="${escapeHtml(quiz.id)}">
+                ${icon("sparkles", 16)} Ôn luyện nhanh lại
+              </button>
+              <button class="btn btn-secondary" data-action="retake-shuffle" data-qid="${escapeHtml(quiz.id)}">
+                ${icon("shuffle", 16)} Trộn câu &amp; thi lại
+              </button>
+              ${
+                wrongIds.length > 0
+                  ? `<button class="btn btn-soft" data-action="retake-wrong" data-qid="${escapeHtml(quiz.id)}">${icon("alert", 16)} Ôn nhanh ${wrongIds.length} câu sai</button>`
+                  : ""
+              }
+            `
           }
         </div>
       </div>
@@ -2414,7 +2813,7 @@ function renderResultView() {
                     </div>
 
                     ${(() => {
-                      const canUseAiExplain = !isGuest() && state.user && quiz.user_id === state.user.id;
+                      const canUseAiExplain = !isGuest() && !quiz.is_mistake_drill && state.user && quiz.user_id === state.user.id;
                       const isGeneric = isGenericExplanation(q.explanation);
                       const isExplainingNow = Boolean(state.explainingQuestionIds[qid]);
                       if (!q.explanation && !q.source_excerpt && !canUseAiExplain) return "";
@@ -2526,10 +2925,12 @@ function renderSharedFolderView() {
                     <div class="quiz-meta-row">
                       <span class="badge badge-primary">${q.question_count} câu</span>
                       <span class="badge badge-neutral">${icon("clock", 12)} ${q.duration_minutes} phút</span>
+                      ${q.has_active_attempt ? `<span class="badge badge-warning">Đang làm dở</span>` : ""}
                     </div>
+                    ${renderQuizScoreHistoryStrip(q)}
                     <div class="quiz-card-footer">
                       <button class="btn btn-primary btn-sm" data-action="open-quiz" data-id="${escapeHtml(q.id)}">
-                        ${icon("play", 15)} Làm thử miễn phí
+                        ${icon("play", 15)} ${q.has_active_attempt ? "Tiếp tục làm" : "Làm thử miễn phí"}
                       </button>
                     </div>
                   </article>
@@ -2620,7 +3021,12 @@ function renderSharedFolderView() {
           <span class="badge badge-primary">${sf.quizzes.length} bộ đề</span>
         </div>
         <h1 class="page-title">${escapeHtml(sf.folder_name)}</h1>
-        <p class="page-subtitle">Chọn bất kỳ bộ đề nào bên dưới để Thi thử tính giờ hoặc Ôn luyện nhanh — kết quả của riêng bạn vẫn tự động lưu lên đám mây.</p>
+        <p class="page-subtitle">Chọn bất kỳ bộ đề nào bên dưới để Thi thử tính giờ hoặc Ôn luyện nhanh — kết quả và câu sai của riêng bạn đều tự động lưu lên đám mây.</p>
+      </div>
+      <div class="row">
+        <button class="btn btn-soft" data-action="open-mistakes" data-scope-share="${escapeHtml(sf.share_code)}">
+          ${icon("xCircle", 16)} Tổng hợp &amp; làm lại câu sai
+        </button>
       </div>
     </div>
 
@@ -2641,10 +3047,12 @@ function renderSharedFolderView() {
               <div class="quiz-meta-row">
                 <span class="badge badge-primary">${q.question_count} câu</span>
                 <span class="badge badge-neutral">${icon("clock", 12)} ${q.duration_minutes} phút</span>
+                ${q.has_active_attempt ? `<span class="badge badge-warning">Đang làm dở</span>` : ""}
               </div>
+              ${renderQuizScoreHistoryStrip(q)}
               <div class="quiz-card-footer">
                 <button class="btn btn-primary btn-sm" data-action="open-quiz" data-id="${escapeHtml(q.id)}">
-                  ${icon("play", 15)} Mở bài thi
+                  ${icon("play", 15)} ${q.has_active_attempt ? "Tiếp tục làm" : "Mở bài thi"}
                 </button>
               </div>
             </article>
@@ -3475,7 +3883,7 @@ function openSubmitConfirmModal() {
 // ============================================================================
 
 async function _sendExamProgressNow() {
-  if (!state.examAttempt) return;
+  if (!state.examAttempt || state.examAttempt.is_mistake_drill) return;
   state.syncPending = false;
   state.examSyncState = "saving";
   const badge = document.getElementById("exam-sync-badge");
@@ -3497,7 +3905,7 @@ async function _sendExamProgressNow() {
 }
 
 function syncExamProgress() {
-  if (!state.examAttempt) return;
+  if (!state.examAttempt || state.examAttempt.is_mistake_drill) return;
   state.syncPending = true;
   if (state.syncDebounceTimer) clearTimeout(state.syncDebounceTimer);
   state.syncDebounceTimer = setTimeout(() => {
@@ -3655,6 +4063,64 @@ async function handleSubmitExam(isTimeout = false) {
     state.syncDebounceTimer = null;
   }
   try {
+    if (state.examAttempt.is_mistake_drill && state.examQuiz && state.examQuiz.is_mistake_drill) {
+      const qz = state.examQuiz;
+      const att = state.examAttempt;
+      const qMap = Object.fromEntries((qz.questions || []).map((q) => [q.id, q]));
+      const payloadAnswers = (att.question_order || [])
+        .map((uid) => {
+          const q = qMap[uid];
+          if (!q) return null;
+          const chosen = att.answers[uid];
+          return {
+            quiz_id: q._quiz_id,
+            question_id: q._question_id,
+            chosen_index: chosen !== undefined ? Number(chosen) : null,
+          };
+        })
+        .filter(Boolean);
+
+      const res = await api.submitMistakeReview(payloadAnswers);
+
+      // Build per-topic/quiz breakdown locally for Result View
+      const byTopic = new Map();
+      for (const uid of att.question_order || []) {
+        const q = qMap[uid];
+        if (!q) continue;
+        const key = q.topic_title || "Kiến thức chung";
+        const cur = byTopic.get(key) || { topic_id: q.topic_id || key, topic_title: key, correct: 0, total: 0 };
+        cur.total += 1;
+        if (att.answers[uid] !== undefined && Number(att.answers[uid]) === Number(q.correct_index)) {
+          cur.correct += 1;
+        }
+        byTopic.set(key, cur);
+      }
+      const topic_breakdown = Array.from(byTopic.values()).map((tb) => ({
+        ...tb,
+        percent: tb.total > 0 ? Math.round((tb.correct / tb.total) * 1000) / 10 : 0,
+      }));
+
+      state.resultData = {
+        attempt: {
+          ...att,
+          status: "submitted",
+          score_correct: res.score_correct,
+          score_total: res.score_total,
+          score_percent: res.score_percent,
+        },
+        quiz: qz,
+        topic_breakdown,
+      };
+      state.reviewFilter = "all";
+      state.view = "result";
+      render();
+      showToast(
+        `Đã khắc phục thành công ${res.mastered_now}/${res.score_total} câu sai (${res.score_percent}%)!`,
+        "success"
+      );
+      return;
+    }
+
     const result = await api.submitAttempt(
       state.examAttempt.id,
       state.examAttempt.answers,
@@ -3935,6 +4401,13 @@ function bindWorkspaceEvents() {
   const bindQuizCardActions = (root) => {
     root.querySelectorAll('[data-action="open-quiz"]').forEach((b) =>
       b.addEventListener("click", () => openQuizDetail(b.dataset.id))
+    );
+
+    root.querySelectorAll('[data-action="view-result"]').forEach((b) =>
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openAttemptResult(b.dataset.aid);
+      })
     );
 
     root.querySelectorAll('[data-action="toggle-free-quiz"]').forEach((b) =>
@@ -4394,14 +4867,15 @@ function bindWorkspaceEvents() {
     }
   });
 
-  appEl.querySelectorAll('[data-action="view-result"]').forEach((b) =>
-    b.addEventListener("click", () => openAttemptResult(b.dataset.aid))
-  );
-
   // Exam Player events (Targeted 60fps updates — never rebuilds sidebar/nav grid!)
   appEl.querySelector('[data-action="exit-exam"]')?.addEventListener("click", async () => {
     const qz = state.examQuiz;
+    const isDrill = Boolean(state.examAttempt && state.examAttempt.is_mistake_drill);
     clearExamTimer();
+    if (isDrill) {
+      await openMistakesView(state.mistakesScope);
+      return;
+    }
     flushExamProgress().catch(() => {});
     showToast("Tiến độ làm bài đã được lưu tự động. Bạn có thể quay lại làm tiếp bất cứ lúc nào!", "info");
     await openQuizDetail(qz.id, qz);
@@ -4534,6 +5008,74 @@ function bindWorkspaceEvents() {
       }
     })
   );
+
+  appEl.querySelectorAll('[data-action="open-mistakes"]').forEach((b) =>
+    b.addEventListener("click", () => {
+      const scope = {};
+      if (b.dataset.scopeFolder) scope.folderId = b.dataset.scopeFolder;
+      if (b.dataset.scopeShare) scope.shareCode = b.dataset.scopeShare;
+      if (b.dataset.scopeQuiz) scope.quizId = b.dataset.scopeQuiz;
+      openMistakesView(scope);
+    })
+  );
+
+  appEl.querySelectorAll('[data-action="back-to-mistakes"]').forEach((b) =>
+    b.addEventListener("click", () => openMistakesView(state.mistakesScope))
+  );
+
+  appEl.querySelectorAll('[data-action="mistakes-filter"]').forEach((b) =>
+    b.addEventListener("click", () => {
+      state.mistakesFilter = b.dataset.filter;
+      render();
+    })
+  );
+
+  document.getElementById("mistakes-quiz-select")?.addEventListener("change", (e) => {
+    state.mistakesQuizFilter = e.target.value;
+    render();
+  });
+
+  document.getElementById("mistakes-shuffle-opt")?.addEventListener("change", (e) => {
+    state.mistakesShuffle = e.target.checked;
+  });
+
+  appEl.querySelector('[data-action="start-mistakes-practice"]')?.addEventListener("click", () => {
+    const items = getFilteredMistakeItems();
+    startMistakeDrill(items, "practice");
+  });
+
+  appEl.querySelector('[data-action="start-mistakes-exam"]')?.addEventListener("click", () => {
+    const items = getFilteredMistakeItems();
+    startMistakeDrill(items, "exam");
+  });
+
+  appEl.querySelector('[data-action="retake-drill-wrong"]')?.addEventListener("click", () => {
+    const { attempt: oldAtt, quiz } = state.resultData || {};
+    if (!oldAtt || !quiz) return;
+    const qMap = Object.fromEntries((quiz.questions || []).map((q) => [q.id, q]));
+    const stillWrongItems = (oldAtt.question_order || [])
+      .map((uid) => {
+        const q = qMap[uid];
+        const chosen = oldAtt.answers[uid];
+        if (!q || (chosen !== undefined && Number(chosen) === Number(q.correct_index))) return null;
+        return {
+          uid: q.id,
+          quiz_id: q._quiz_id,
+          quiz_title: q._quiz_title || "",
+          question_id: q._question_id,
+          topic_id: q.topic_id,
+          topic_title: q.topic_title,
+          difficulty: q.difficulty,
+          question: q.question,
+          options: q.options,
+          correct_index: q.correct_index,
+          explanation: q.explanation,
+          source_excerpt: q.source_excerpt,
+        };
+      })
+      .filter(Boolean);
+    startMistakeDrill(stillWrongItems, "practice");
+  });
 
   // In Result View, bind single-question AI explain buttons (exam view binds inside examCard)
   if (state.view !== "exam") {

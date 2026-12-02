@@ -149,6 +149,15 @@ class UnlockFolderRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=64)
 
 
+class RecentScoreItem(BaseModel):
+    attempt_id: str
+    mode: str = "exam"
+    score_correct: int
+    score_total: int
+    score_percent: float
+    submitted_at: str
+
+
 class SharedFolderQuizItem(BaseModel):
     id: str
     title: str
@@ -157,6 +166,13 @@ class SharedFolderQuizItem(BaseModel):
     question_count: int
     source_files: List[str] = Field(default_factory=list)
     is_free_preview: bool = False
+    best_score_percent: Optional[float] = None
+    latest_score_percent: Optional[float] = None
+    latest_score_correct: Optional[int] = None
+    latest_score_total: Optional[int] = None
+    attempt_count: int = 0
+    has_active_attempt: bool = False
+    recent_scores: List[RecentScoreItem] = Field(default_factory=list)
     created_at: str
 
 
@@ -186,6 +202,13 @@ class PublicFreeQuizItem(BaseModel):
     folder_color: str = "#7C3AED"
     owner_name: Optional[str] = None
     share_code: Optional[str] = None
+    best_score_percent: Optional[float] = None
+    latest_score_percent: Optional[float] = None
+    latest_score_correct: Optional[int] = None
+    latest_score_total: Optional[int] = None
+    attempt_count: int = 0
+    has_active_attempt: bool = False
+    recent_scores: List[RecentScoreItem] = Field(default_factory=list)
     created_at: str
 
 
@@ -335,8 +358,12 @@ class QuizSummary(BaseModel):
     is_shared: bool = False
     share_code: Optional[str] = None
     best_score_percent: Optional[float] = None
+    latest_score_percent: Optional[float] = None
+    latest_score_correct: Optional[int] = None
+    latest_score_total: Optional[int] = None
     attempt_count: int = 0
     has_active_attempt: bool = False
+    recent_scores: List[RecentScoreItem] = Field(default_factory=list)
     created_at: str
     updated_at: str
 
@@ -386,7 +413,7 @@ class AttemptOut(BaseModel):
     quiz_id: str
     user_id: str
     user_name: str
-    mode: Literal["exam", "practice"] = "exam"
+    mode: Literal["exam", "practice", "mistake_review"] = "exam"
     status: Literal["in_progress", "submitted"]
     question_order: List[str]
     option_orders: Dict[str, List[int]]
@@ -414,3 +441,60 @@ class AttemptResultOut(BaseModel):
     attempt: AttemptOut
     quiz: QuizDetail
     topic_breakdown: List[TopicScoreBreakdown]
+
+
+# ---------- Mistakes Bank (Tổng hợp & Làm lại câu sai) ----------
+
+class MistakeQuestionItem(BaseModel):
+    uid: str  # unique key "{quiz_id}::{question_id}"
+    quiz_id: str
+    quiz_title: str
+    folder_id: str
+    question_id: str
+    topic_id: str
+    topic_title: str
+    difficulty: Literal["easy", "medium", "hard"] = "medium"
+    question: str
+    options: List[str]
+    correct_index: int
+    explanation: str = ""
+    source_excerpt: str = ""
+    wrong_count: int = 1
+    still_wrong: bool = True
+    last_chosen_index: Optional[int] = None
+    last_wrong_at: str = ""
+
+
+class MistakeQuizGroup(BaseModel):
+    quiz_id: str
+    quiz_title: str
+    still_wrong_count: int
+    total_wrong_count: int
+
+
+class MistakesSummaryOut(BaseModel):
+    scope_label: str = "Tất cả các bộ đề"
+    total_still_wrong: int = 0
+    total_all_wrong: int = 0
+    mastered_count: int = 0
+    quiz_count_with_mistakes: int = 0
+    by_quiz: List[MistakeQuizGroup] = Field(default_factory=list)
+    items: List[MistakeQuestionItem] = Field(default_factory=list)
+
+
+class MistakeReviewAnswer(BaseModel):
+    quiz_id: str
+    question_id: str
+    chosen_index: Optional[int] = None
+
+
+class MistakeReviewSubmitRequest(BaseModel):
+    answers: List[MistakeReviewAnswer] = Field(..., min_length=1, max_length=500)
+
+
+class MistakeReviewSubmitResponse(BaseModel):
+    score_correct: int
+    score_total: int
+    score_percent: float
+    mastered_now: int
+    still_wrong_now: int

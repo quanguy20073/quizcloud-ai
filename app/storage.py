@@ -643,7 +643,12 @@ class SQLiteStorage(StorageBackend):
     def list_user_attempt_stats(self, user_id: str) -> List[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, quiz_id, status, score_percent, updated_at FROM qc_attempts WHERE user_id = ? ORDER BY updated_at DESC",
+                """
+                SELECT id, quiz_id, mode, status, score_correct, score_total, score_percent, submitted_at, updated_at
+                FROM qc_attempts
+                WHERE user_id = ?
+                ORDER BY updated_at DESC
+                """,
                 (user_id,),
             ).fetchall()
             return [dict(r) for r in rows]
@@ -1160,7 +1165,7 @@ class SupabaseStorage(StorageBackend):
             "qc_attempts",
             {
                 "user_id": f"eq.{user_id}",
-                "select": "id,quiz_id,status,score_percent,updated_at",
+                "select": "id,quiz_id,mode,status,score_correct,score_total,score_percent,submitted_at,updated_at",
                 "order": "updated_at.desc",
             },
         )

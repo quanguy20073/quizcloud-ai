@@ -58,6 +58,11 @@ from app.models import (
     GenerateQuizRequest,
     IdentifyResponse,
     IpMatchedProfile,
+    MistakeQuestionItem,
+    MistakeQuizGroup,
+    MistakeReviewSubmitRequest,
+    MistakeReviewSubmitResponse,
+    MistakesSummaryOut,
     PublicCatalogOut,
     PublicFreeQuizItem,
     PublicProtectedFolderItem,
@@ -65,6 +70,7 @@ from app.models import (
     QuizQuestion,
     QuizSummary,
     QuizUpdateRequest,
+    RecentScoreItem,
     RecoverRequest,
     RegisterRequest,
     ResumeByIpRequest,
@@ -225,18 +231,67 @@ def _can_access_quiz(
     return False
 
 
+def _summarize_quiz_attempts(q_attempts: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Summarize real (non-mistake-drill) attempts for a quiz card: latest score, recent history, best, active."""
+    normal = [a for a in q_attempts if (a.get("mode") or "exam") != "mistake_review"]
+    submitted = [a for a in normal if a.get("status") == "submitted"]
+    submitted.sort(key=lambda a: str(a.get("submitted_at") or a.get("updated_at") or ""), reverse=True)
+    active = any(a.get("status") == "in_progress" for a in normal)
+    best = max((float(a.get("score_percent", 0.0)) for a in submitted), default=None)
+    latest = submitted[0] if submitted else None
+    recent_scores = [
+        RecentScoreItem(
+            attempt_id=a["id"],
+            mode=a.get("mode") or "exam",
+            score_correct=int(a.get("score_correct", 0)),
+            score_total=int(a.get("score_total", 0)),
+            score_percent=float(a.get("score_percent", 0.0)),
+            submitted_at=str(a.get("submitted_at") or a.get("updated_at") or ""),
+        )
+        for a in submitted[:4]
+    ]
+    return {
+        "best_score_percent": best,
+        "latest_score_percent": float(latest.get("score_percent", 0.0)) if latest else None,
+        "latest_score_correct": int(latest.get("score_correct", 0)) if latest else None,
+        "latest_score_total": int(latest.get("score_total", 0)) if latest else None,
+        "attempt_count": len(submitted),
+        "has_active_attempt": active,
+        "recent_scores": recent_scores,
+    }
+
+
+def _optional_user_attempt_map(
+    storage: StorageBackend,
+    x_device_token: Optional[str],
+) -> Dict[str, List[Dict[str, Any]]]:
+    if not x_device_token:
+        return {}
+    user = storage.get_user_by_token(x_device_token.strip())
+    if not user:
+        return {}
+    attempts = storage.list_user_attempt_stats(user["id"])
+    by_quiz: Dict[str, List[Dict[str, Any]]] = {}
+    for a in attempts:
+        by_quiz.setdefault(a["quiz_id"], []).append(a)
+    return by_quiz
+
+
 def _build_shared_folder_out(
     folder: Dict[str, Any],
     storage: StorageBackend,
     unlocked: bool,
+    user_attempts_by_quiz: Optional[Dict[str, List[Dict[str, Any]]]] = None,
 ) -> SharedFolderOut:
     owner = storage.get_user_by_id(folder["user_id"])
     owner_name = owner["display_name"] if owner else None
     pw_hash = folder.get("share_password_hash") or ""
     has_pw = bool(pw_hash)
     quizzes_raw = storage.list_quizzes_in_folder(folder["id"])
+    att_map = user_attempts_by_quiz or {}
 
     def _to_item(q: Dict[str, Any]) -> SharedFolderQuizItem:
+        stats = _summarize_quiz_attempts(att_map.get(q["id"], []))
         return SharedFolderQuizItem(
             id=q["id"],
             title=q["title"],
@@ -245,6 +300,13 @@ def _build_shared_folder_out(
             question_count=len(q.get("questions") or []),
             source_files=q.get("source_files", []),
             is_free_preview=bool(q.get("is_shared", False)),
+            best_score_percent=stats["best_score_percent"],
+            latest_score_percent=stats["latest_score_percent"],
+            latest_score_correct=stats["latest_score_correct"],
+            latest_score_total=stats["latest_score_total"],
+            attempt_count=stats["attempt_count"],
+            has_active_attempt=stats["has_active_attempt"],
+            recent_scores=stats["recent_scores"],
             created_at=q["created_at"],
         )
 
@@ -1195,10 +1257,7 @@ async def get_workspace_bundle(user: Dict[str, Any] = Depends(get_owner_user)) -
 
     quiz_outs = []
     for q in quizzes:
-        q_attempts = by_quiz.get(q["id"], [])
-        submitted = [a for a in q_attempts if a["status"] == "submitted"]
-        active = any(a["status"] == "in_progress" for a in q_attempts)
-        best = max((float(a.get("score_percent", 0.0)) for a in submitted), default=None)
+        stats = _summarize_quiz_attempts(by_quiz.get(q["id"], []))
         quiz_outs.append(
             QuizSummary(
                 id=q["id"],
@@ -1211,9 +1270,13 @@ async def get_workspace_bundle(user: Dict[str, Any] = Depends(get_owner_user)) -
                 question_count=len(q.get("questions") or []),
                 is_shared=bool(q.get("is_shared", False)),
                 share_code=q.get("share_code"),
-                best_score_percent=best,
-                attempt_count=len(submitted),
-                has_active_attempt=active,
+                best_score_percent=stats["best_score_percent"],
+                latest_score_percent=stats["latest_score_percent"],
+                latest_score_correct=stats["latest_score_correct"],
+                latest_score_total=stats["latest_score_total"],
+                attempt_count=stats["attempt_count"],
+                has_active_attempt=stats["has_active_attempt"],
+                recent_scores=stats["recent_scores"],
                 created_at=q["created_at"],
                 updated_at=q["updated_at"],
             ).model_dump()
@@ -1236,10 +1299,7 @@ def list_quizzes(
 
     summaries: List[QuizSummary] = []
     for q in quizzes:
-        q_attempts = by_quiz.get(q["id"], [])
-        submitted = [a for a in q_attempts if a["status"] == "submitted"]
-        active = any(a["status"] == "in_progress" for a in q_attempts)
-        best = max((float(a.get("score_percent", 0.0)) for a in submitted), default=None)
+        stats = _summarize_quiz_attempts(by_quiz.get(q["id"], []))
         summaries.append(
             QuizSummary(
                 id=q["id"],
@@ -1252,9 +1312,13 @@ def list_quizzes(
                 question_count=len(q.get("questions") or []),
                 is_shared=bool(q.get("is_shared", False)),
                 share_code=q.get("share_code"),
-                best_score_percent=best,
-                attempt_count=len(submitted),
-                has_active_attempt=active,
+                best_score_percent=stats["best_score_percent"],
+                latest_score_percent=stats["latest_score_percent"],
+                latest_score_correct=stats["latest_score_correct"],
+                latest_score_total=stats["latest_score_total"],
+                attempt_count=stats["attempt_count"],
+                has_active_attempt=stats["has_active_attempt"],
+                recent_scores=stats["recent_scores"],
                 created_at=q["created_at"],
                 updated_at=q["updated_at"],
             )
@@ -1456,12 +1520,15 @@ async def explain_all_questions_in_quiz(
 
 
 @app.get("/api/public/catalog", response_model=PublicCatalogOut)
-async def get_public_catalog() -> PublicCatalogOut:
+async def get_public_catalog(
+    x_device_token: Optional[str] = Header(default=None, alias="X-Device-Token"),
+) -> PublicCatalogOut:
     """Public Free Access showcase: explicitly free quizzes on top + password-protected shared folders below."""
     storage = get_storage()
-    shared_folders, shared_quizzes = await asyncio.gather(
+    shared_folders, shared_quizzes, user_att_map = await asyncio.gather(
         asyncio.to_thread(storage.list_public_shared_folders),
         asyncio.to_thread(storage.list_public_shared_quizzes),
+        asyncio.to_thread(_optional_user_attempt_map, storage, x_device_token),
     )
 
     folder_map: Dict[str, Dict[str, Any]] = {f["id"]: f for f in shared_folders}
@@ -1503,6 +1570,7 @@ async def get_public_catalog() -> PublicCatalogOut:
             f_obj = await asyncio.to_thread(storage.get_folder, q["folder_id"])
             if f_obj:
                 folder_map[f_obj["id"]] = f_obj
+        stats = _summarize_quiz_attempts(user_att_map.get(q["id"], []))
         free_quizzes.append(
             PublicFreeQuizItem(
                 id=q["id"],
@@ -1515,6 +1583,13 @@ async def get_public_catalog() -> PublicCatalogOut:
                 folder_color=(f_obj.get("color") or "#7C3AED") if f_obj else "#7C3AED",
                 owner_name=_owner_name(q["user_id"]),
                 share_code=q.get("share_code"),
+                best_score_percent=stats["best_score_percent"],
+                latest_score_percent=stats["latest_score_percent"],
+                latest_score_correct=stats["latest_score_correct"],
+                latest_score_total=stats["latest_score_total"],
+                attempt_count=stats["attempt_count"],
+                has_active_attempt=stats["has_active_attempt"],
+                recent_scores=stats["recent_scores"],
                 created_at=q["created_at"],
             )
         )
@@ -1526,6 +1601,7 @@ async def get_public_catalog() -> PublicCatalogOut:
 def get_shared_folder(
     share_code: str,
     x_folder_access_token: Optional[str] = Header(default=None, alias="X-Folder-Access-Token"),
+    x_device_token: Optional[str] = Header(default=None, alias="X-Device-Token"),
 ) -> SharedFolderOut:
     storage = get_storage()
     folder = storage.get_folder_by_share_code(share_code)
@@ -1536,11 +1612,16 @@ def get_shared_folder(
         bool(x_folder_access_token)
         and verify_folder_access_token(x_folder_access_token, folder["id"], folder["share_code"], pw_hash)
     )
-    return _build_shared_folder_out(folder, storage, unlocked=unlocked)
+    user_att_map = _optional_user_attempt_map(storage, x_device_token)
+    return _build_shared_folder_out(folder, storage, unlocked=unlocked, user_attempts_by_quiz=user_att_map)
 
 
 @app.post("/api/share/folder/{share_code}/unlock", response_model=SharedFolderOut)
-def unlock_shared_folder(share_code: str, body: UnlockFolderRequest) -> SharedFolderOut:
+def unlock_shared_folder(
+    share_code: str,
+    body: UnlockFolderRequest,
+    x_device_token: Optional[str] = Header(default=None, alias="X-Device-Token"),
+) -> SharedFolderOut:
     storage = get_storage()
     folder = storage.get_folder_by_share_code(share_code)
     if not folder:
@@ -1548,7 +1629,8 @@ def unlock_shared_folder(share_code: str, body: UnlockFolderRequest) -> SharedFo
     pw_hash = folder.get("share_password_hash") or ""
     if pw_hash and not verify_share_password(body.password.strip(), pw_hash):
         raise HTTPException(status_code=403, detail="Mật khẩu thư mục không đúng. Vui lòng thử lại.")
-    return _build_shared_folder_out(folder, storage, unlocked=True)
+    user_att_map = _optional_user_attempt_map(storage, x_device_token)
+    return _build_shared_folder_out(folder, storage, unlocked=True, user_attempts_by_quiz=user_att_map)
 
 
 @app.post("/api/share/folder/{share_code}/clone", response_model=FolderOut)
@@ -1658,7 +1740,7 @@ def list_quiz_attempts(
     if not _can_access_quiz(quiz, user, storage, x_folder_access_token):
         raise HTTPException(status_code=403, detail="Không có quyền truy cập.")
     rows = storage.list_attempts(quiz_id, user["id"])
-    return [_to_attempt_out(r) for r in rows]
+    return [_to_attempt_out(r) for r in rows if (r.get("mode") or "exam") != "mistake_review"]
 
 
 @app.post("/api/quizzes/{quiz_id}/attempts/start", response_model=AttemptOut)
@@ -1831,6 +1913,268 @@ def get_attempt_result(attempt_id: str, user: Dict[str, Any] = Depends(get_curre
         attempt=_to_attempt_out(attempt),
         quiz=_to_quiz_detail(quiz, storage),
         topic_breakdown=breakdown,
+    )
+
+
+# ==============================================================================
+# Mistakes Bank — Tổng hợp & Làm lại những câu sai (Chủ sở hữu & Khách)
+# ==============================================================================
+
+@app.get("/api/mistakes", response_model=MistakesSummaryOut)
+def get_user_mistakes(
+    folder_id: Optional[str] = None,
+    share_code: Optional[str] = None,
+    quiz_id: Optional[str] = None,
+    user: Dict[str, Any] = Depends(get_current_user),
+    x_folder_access_token: Optional[str] = Header(default=None, alias="X-Folder-Access-Token"),
+) -> MistakesSummaryOut:
+    """Aggregate all questions the current user got wrong (by folder, shared folder, quiz, or overall)."""
+    storage = get_storage()
+    scope_label = "Tất cả các bộ đề đã làm"
+    scoped_quizzes: Dict[str, Dict[str, Any]] = {}
+
+    if share_code:
+        folder = storage.get_folder_by_share_code(share_code)
+        if not folder:
+            raise HTTPException(status_code=404, detail="Không tìm thấy thư mục chia sẻ.")
+        scope_label = f"Thư mục: {folder['name']}"
+        for q in storage.list_quizzes_in_folder(folder["id"]):
+            if _can_access_quiz(q, user, storage, x_folder_access_token):
+                scoped_quizzes[q["id"]] = q
+    elif quiz_id:
+        q = storage.get_quiz(quiz_id)
+        if not q or not _can_access_quiz(q, user, storage, x_folder_access_token):
+            raise HTTPException(status_code=404, detail="Không tìm thấy bộ đề.")
+        scope_label = q["title"]
+        scoped_quizzes[q["id"]] = q
+    elif folder_id:
+        folder = storage.get_folder(folder_id)
+        if not folder:
+            raise HTTPException(status_code=404, detail="Không tìm thấy thư mục.")
+        scope_label = f"Thư mục: {folder['name']}"
+        for q in storage.list_quizzes_in_folder(folder["id"]):
+            if _can_access_quiz(q, user, storage, x_folder_access_token):
+                scoped_quizzes[q["id"]] = q
+
+    attempts = storage.list_user_attempts(user["id"])
+    if not attempts:
+        return MistakesSummaryOut(scope_label=scope_label)
+
+    # If no explicit scope filter was given, resolve all quizzes the user has attempted & can still access
+    if not share_code and not quiz_id and not folder_id:
+        seen_qids = {a["quiz_id"] for a in attempts}
+        for qid in seen_qids:
+            q = storage.get_quiz(qid)
+            if q and _can_access_quiz(q, user, storage, x_folder_access_token):
+                scoped_quizzes[q["id"]] = q
+
+    if not scoped_quizzes:
+        return MistakesSummaryOut(scope_label=scope_label)
+
+    # Replay attempts chronologically (oldest -> newest) so re-doing a wrong question correctly marks it mastered!
+    scoped_attempts = [a for a in attempts if a["quiz_id"] in scoped_quizzes]
+    scoped_attempts.sort(key=lambda a: str(a.get("submitted_at") or a.get("updated_at") or a.get("started_at") or ""))
+
+    q_lookup_by_quiz: Dict[str, Dict[str, Dict[str, Any]]] = {
+        qz_id: {str(item["id"]): item for item in (qz.get("questions") or [])}
+        for qz_id, qz in scoped_quizzes.items()
+    }
+
+    # key: (quiz_id, question_id) -> tracking dict
+    mistake_map: Dict[tuple[str, str], Dict[str, Any]] = {}
+
+    for att in scoped_attempts:
+        qz_id = att["quiz_id"]
+        q_lookup = q_lookup_by_quiz.get(qz_id) or {}
+        mode = att.get("mode") or "exam"
+        status = att.get("status") or "in_progress"
+        answers = att.get("answers") or {}
+        q_order = att.get("question_order") or []
+        ts = str(att.get("submitted_at") or att.get("updated_at") or att.get("started_at") or "")
+
+        if status == "submitted":
+            eval_qids = list(answers.keys()) if mode == "mistake_review" else list(q_order)
+            for qid in eval_qids:
+                qid_str = str(qid)
+                q_obj = q_lookup.get(qid_str)
+                if not q_obj:
+                    continue
+                chosen = answers.get(qid_str)
+                is_right = chosen is not None and int(chosen) == int(q_obj["correct_index"])
+                key = (qz_id, qid_str)
+                if is_right:
+                    if key in mistake_map:
+                        mistake_map[key]["still_wrong"] = False
+                else:
+                    rec = mistake_map.get(key)
+                    if rec is None:
+                        mistake_map[key] = {
+                            "wrong_count": 1,
+                            "still_wrong": True,
+                            "last_chosen_index": int(chosen) if chosen is not None else None,
+                            "last_wrong_at": ts,
+                        }
+                    else:
+                        rec["wrong_count"] += 1
+                        rec["still_wrong"] = True
+                        rec["last_chosen_index"] = int(chosen) if chosen is not None else None
+                        rec["last_wrong_at"] = ts
+        elif status == "in_progress" and mode == "practice":
+            # In Practice mode, include questions already answered wrong even before clicking "Tổng kết"
+            for qid_raw, chosen in answers.items():
+                qid_str = str(qid_raw)
+                q_obj = q_lookup.get(qid_str)
+                if not q_obj or chosen is None:
+                    continue
+                is_right = int(chosen) == int(q_obj["correct_index"])
+                key = (qz_id, qid_str)
+                if is_right:
+                    if key in mistake_map:
+                        mistake_map[key]["still_wrong"] = False
+                else:
+                    rec = mistake_map.get(key)
+                    if rec is None:
+                        mistake_map[key] = {
+                            "wrong_count": 1,
+                            "still_wrong": True,
+                            "last_chosen_index": int(chosen),
+                            "last_wrong_at": ts,
+                        }
+                    else:
+                        rec["wrong_count"] += 1
+                        rec["still_wrong"] = True
+                        rec["last_chosen_index"] = int(chosen)
+                        rec["last_wrong_at"] = ts
+
+    items: List[MistakeQuestionItem] = []
+    by_quiz_counts: Dict[str, Dict[str, Any]] = {}
+
+    for (qz_id, qid_str), rec in mistake_map.items():
+        qz = scoped_quizzes[qz_id]
+        q_obj = q_lookup_by_quiz[qz_id][qid_str]
+        items.append(
+            MistakeQuestionItem(
+                uid=f"{qz_id}::{qid_str}",
+                quiz_id=qz_id,
+                quiz_title=qz["title"],
+                folder_id=qz["folder_id"],
+                question_id=qid_str,
+                topic_id=str(q_obj.get("topic_id") or "topic_1"),
+                topic_title=str(q_obj.get("topic_title") or "Kiến thức chung"),
+                difficulty=q_obj.get("difficulty") or "medium",
+                question=q_obj["question"],
+                options=list(q_obj.get("options") or []),
+                correct_index=int(q_obj["correct_index"]),
+                explanation=str(q_obj.get("explanation") or ""),
+                source_excerpt=str(q_obj.get("source_excerpt") or ""),
+                wrong_count=int(rec["wrong_count"]),
+                still_wrong=bool(rec["still_wrong"]),
+                last_chosen_index=rec["last_chosen_index"],
+                last_wrong_at=str(rec["last_wrong_at"]),
+            )
+        )
+        grp = by_quiz_counts.setdefault(
+            qz_id,
+            {"quiz_id": qz_id, "quiz_title": qz["title"], "still_wrong_count": 0, "total_wrong_count": 0},
+        )
+        grp["total_wrong_count"] += 1
+        if rec["still_wrong"]:
+            grp["still_wrong_count"] += 1
+
+    # Sort: still_wrong first, then most missed, then newest mistake
+    items.sort(key=lambda x: (not x.still_wrong, -x.wrong_count, x.last_wrong_at), reverse=False)
+    items.sort(key=lambda x: (0 if x.still_wrong else 1, -x.wrong_count))
+
+    still_wrong_total = sum(1 for it in items if it.still_wrong)
+    mastered_total = len(items) - still_wrong_total
+    quiz_groups = [
+        MistakeQuizGroup(**g)
+        for g in sorted(by_quiz_counts.values(), key=lambda g: (-g["still_wrong_count"], g["quiz_title"]))
+    ]
+
+    return MistakesSummaryOut(
+        scope_label=scope_label,
+        total_still_wrong=still_wrong_total,
+        total_all_wrong=len(items),
+        mastered_count=mastered_total,
+        quiz_count_with_mistakes=len(quiz_groups),
+        by_quiz=quiz_groups,
+        items=items,
+    )
+
+
+@app.post("/api/mistakes/submit-review", response_model=MistakeReviewSubmitResponse)
+def submit_mistake_review(
+    body: MistakeReviewSubmitRequest,
+    user: Dict[str, Any] = Depends(get_current_user),
+    x_folder_access_token: Optional[str] = Header(default=None, alias="X-Folder-Access-Token"),
+) -> MistakeReviewSubmitResponse:
+    """Persist results of a cross-quiz Mistake Retake session so mastered questions automatically clear."""
+    storage = get_storage()
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for ans in body.answers:
+        grouped.setdefault(ans.quiz_id, []).append(
+            {"question_id": ans.question_id, "chosen_index": ans.chosen_index}
+        )
+
+    total_correct = 0
+    total_questions = 0
+    now = utc_now_iso()
+
+    for qz_id, entries in grouped.items():
+        quiz = storage.get_quiz(qz_id)
+        if not quiz or not _can_access_quiz(quiz, user, storage, x_folder_access_token):
+            continue
+        q_lookup = {str(q["id"]): q for q in (quiz.get("questions") or [])}
+        q_order: List[str] = []
+        ans_map: Dict[str, int] = {}
+        qz_correct = 0
+        for e in entries:
+            qid = str(e["question_id"])
+            q_obj = q_lookup.get(qid)
+            if not q_obj:
+                continue
+            q_order.append(qid)
+            total_questions += 1
+            chosen = e["chosen_index"]
+            if chosen is not None:
+                ans_map[qid] = int(chosen)
+                if int(chosen) == int(q_obj["correct_index"]):
+                    qz_correct += 1
+                    total_correct += 1
+
+        if q_order:
+            pct = round((qz_correct / len(q_order)) * 100.0, 1)
+            storage.create_attempt(
+                {
+                    "quiz_id": qz_id,
+                    "user_id": user["id"],
+                    "user_name": user["display_name"],
+                    "mode": "mistake_review",
+                    "status": "submitted",
+                    "question_order": q_order,
+                    "option_orders": {},
+                    "answers": ans_map,
+                    "flagged": [],
+                    "duration_seconds": 0,
+                    "started_at": now,
+                    "submitted_at": now,
+                    "score_correct": qz_correct,
+                    "score_total": len(q_order),
+                    "score_percent": pct,
+                }
+            )
+
+    if total_questions == 0:
+        raise HTTPException(status_code=400, detail="Không có câu trả lời hợp lệ để lưu kết quả ôn tập.")
+
+    overall_pct = round((total_correct / total_questions) * 100.0, 1)
+    return MistakeReviewSubmitResponse(
+        score_correct=total_correct,
+        score_total=total_questions,
+        score_percent=overall_pct,
+        mastered_now=total_correct,
+        still_wrong_now=total_questions - total_correct,
     )
 
 

@@ -242,4 +242,18 @@ export const api = {
     }),
   getAttemptResult: (attemptId) => request(`/api/attempts/${encodeURIComponent(attemptId)}/result`),
   listQuizAttempts: (quizId) => request(`/api/quizzes/${encodeURIComponent(quizId)}/attempts`),
+
+  getMistakes: (params = {}) => {
+    const qs = new URLSearchParams();
+    if (params.folderId) qs.set("folder_id", params.folderId);
+    if (params.shareCode) qs.set("share_code", params.shareCode);
+    if (params.quizId) qs.set("quiz_id", params.quizId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return request(`/api/mistakes${suffix}`);
+  },
+  submitMistakeReview: (answers) =>
+    request("/api/mistakes/submit-review", {
+      method: "POST",
+      body: JSON.stringify({ answers }),
+    }),
 };
