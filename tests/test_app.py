@@ -1301,6 +1301,178 @@ def test_recent_score_history_and_mistakes_bank_mastery(client: TestClient):
     assert g_mistakes["total_still_wrong"] == len(q1["questions"]) - 1
 
 
+def test_ai_deduplicator_and_batch_zero_duplicates(monkeypatch):
+    """AI batch generation MUST avoid existing folder questions, run sets sequentially with avoid-lists, deduplicate paraphrases, and top up deficits."""
+    import json
+    from types import SimpleNamespace
+    from app import ai_service
+    from app.config import Settings
+
+    # 1. Direct QuestionDeduplicator behavior
+    dedup = ai_service.QuestionDeduplicator(
+        [
+            {
+                "topic_id": "t1",
+                "question": "Câu 1: Bản chất của quy luật giá trị trong sản xuất hàng hóa là gì?",
+                "options": ["Trao đổi theo hao phí lao động xã hội cần thiết", "A", "B", "C"],
+                "correct_index": 0,
+            }
+        ]
+    )
+    # Exact / numbered-prefix duplicate -> caught
+    assert dedup.is_duplicate("Bản chất của quy luật giá trị trong sản xuất hàng hóa là gì?") is True
+    # Paraphrased duplicate with same correct answer -> caught
+    assert (
+        dedup.is_duplicate(
+            "Quy luật giá trị trong sản xuất hàng hóa đòi hỏi nguyên tắc nào?",
+            "Trao đổi theo hao phí lao động xã hội cần thiết",
+        )
+        is True
+    )
+    # Genuinely different question on the same topic -> allowed!
+    assert (
+        dedup.is_duplicate(
+            "Chức năng thước đo giá trị của tiền tệ được thực hiện thông qua yếu tố nào?",
+            "Giá cả hàng hóa trên thị trường",
+        )
+        is False
+    )
+
+    # 2. Mock Gemini client that intentionally returns duplicates on initial call for Set 2,
+    #    then fresh unique questions on the top-up retry!
+    prompts_seen = []
+    call_counter = {"n": 0}
+    unique_bank = [
+        ("Khái niệm hàng hóa có hai thuộc tính cơ bản nào?", "Giá trị sử dụng và giá trị"),
+        ("Lượng giá trị của một đơn vị hàng hóa được đo bằng gì?", "Thời gian lao động xã hội cần thiết"),
+        ("Năng suất lao động xã hội tăng lên làm lượng giá trị một đơn vị hàng hóa thay đổi thế nào?", "Giảm xuống tỷ lệ nghịch"),
+        ("Cường độ lao động tăng lên làm tổng lượng giá trị tạo ra trong cùng thời gian biến đổi ra sao?", "Tăng lên tương ứng"),
+        ("Tiền tệ thực hiện chức năng phương tiện lưu thông khi nào?", "Làm môi giới trung gian trao đổi hàng hóa"),
+        ("Công thức chung của tư bản lưu thông được biểu diễn như thế nào?", "T - H - T' với T' > T"),
+        ("Điều kiện để sức lao động trở thành hàng hóa đặc biệt là gì?", "Người lao động tự do và không có tư liệu sản xuất"),
+        ("Giá trị thặng dư tương đối được tạo ra chủ yếu nhờ biện pháp nào?", "Rút ngắn thời gian lao động tất yếu nhờ tăng năng suất"),
+        ("Tích lũy tư bản về thực chất là quá trình gì?", "Chuyển hóa một phần giá trị thặng dư thành tư bản phụ thêm"),
+        ("Tuần hoàn của tư bản công nghiệp trải qua mấy giai đoạn liên tiếp?", "Ba giai đoạn: mua, sản xuất và bán"),
+        ("Cạnh tranh giữa các ngành dẫn đến sự hình thành phạm trù kinh tế nào?", "Tỷ suất lợi nhuận bình quân và giá cả sản xuất"),
+        ("Địa tô chênh lệch I gắn liền với yếu tố tự nhiên nào của ruộng đất?", "Độ màu mỡ tự nhiên và vị trí địa lý thuận lợi"),
+    ]
+
+    class FakeInteractions:
+        def create(self, **kwargs):
+            prompts_seen.append(kwargs.get("input", ""))
+            call_counter["n"] += 1
+            n = call_counter["n"]
+            if n == 1:
+                # Set 1: returns 3 unique items (0, 1, 2)
+                picked = [unique_bank[0], unique_bank[1], unique_bank[2]]
+            elif n == 2:
+                # Set 2 initial call: intentionally duplicates 2 items from Set 1 (0, 1) + 1 new item (3)!
+                picked = [unique_bank[0], unique_bank[1], unique_bank[3]]
+            elif n == 3:
+                # Set 2 automatic top-up retry for 2 missing questions -> returns 2 fresh items (4, 5)
+                picked = [unique_bank[4], unique_bank[5]]
+            elif n == 4:
+                # Set 3: returns 3 fresh items (6, 7, 8)
+                picked = [unique_bank[6], unique_bank[7], unique_bank[8]]
+            else:
+                picked = [unique_bank[9], unique_bank[10], unique_bank[11]]
+
+            qs = [
+                {
+                    "topic_id": "t1",
+                    "topic_title": "Kinh tế chính trị",
+                    "difficulty": "medium",
+                    "question": stem,
+                    "options": [ans, f"Phương án nhiễu 1 ({i})", f"Phương án nhiễu 2 ({i})", f"Phương án nhiễu 3 ({i})"],
+                    "correct_index": 0,
+                    "explanation": f"**{ans}** là nội dung chuẩn theo tài liệu.",
+                    "source_excerpt": "Chương 2: Hàng hóa và thị trường",
+                }
+                for i, (stem, ans) in enumerate(picked)
+            ]
+            return SimpleNamespace(output_text=json.dumps({"questions": qs}, ensure_ascii=False))
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            self.interactions = FakeInteractions()
+
+    monkeypatch.setattr(ai_service.genai, "Client", FakeClient)
+
+    fake_settings = Settings(gemini_api_key="test-fake-key")
+    topics = [{"id": "t1", "title": "Kinh tế chính trị", "question_count": 3, "enabled": True, "key_concepts": ["Hàng hóa", "Giá trị"]}]
+    existing_folder_qs = [
+        {
+            "topic_id": "t1",
+            "question": "Bản chất của quy luật giá trị trong sản xuất hàng hóa là gì?",
+            "options": ["Trao đổi theo hao phí lao động xã hội cần thiết", "X", "Y", "Z"],
+            "correct_index": 0,
+        }
+    ]
+
+    sets, note = ai_service.generate_batch_quizzes_with_ai(
+        extracted_content="Giáo trình Kinh tế chính trị Mác - Lênin đầy đủ...",
+        title="KTCT",
+        topics=topics,
+        difficulty_mix={"easy": 30, "medium": 50, "hard": 20},
+        num_sets=3,
+        settings=fake_settings,
+        avoid_questions=existing_folder_qs,
+    )
+
+    assert len(sets) == 3
+    assert all(len(s) == 3 for s in sets)
+    assert note == ""
+    # Confirm Set 2's prompt received BOTH the existing folder question AND Set 1's questions in its avoid list!
+    assert "CÁC CÂU HỎI ĐÃ TỒN TẠI" in prompts_seen[1]
+    assert "Khái niệm hàng hóa có hai thuộc tính cơ bản nào?" in prompts_seen[1]
+    assert "Bản chất của quy luật giá trị" in prompts_seen[1]
+    # Confirm 100% unique stems across all 9 generated questions + existing folder question!
+    all_stems = [ai_service.normalize_question_key(q["question"]) for s in sets for q in s]
+    assert len(all_stems) == len(set(all_stems)) == 9
+    assert ai_service.normalize_question_key(existing_folder_qs[0]["question"]) not in all_stems
+
+
+def test_mcq_bank_deduplication_and_single_quiz_folder_exclusion(client):
+    """MCQ bank must collapse duplicate stems inside the file AND single-quiz generation must exclude already-used questions in the same folder."""
+    from app import ai_service
+
+    # Build a bank of 12 entries where 2 entries are exact duplicates of earlier stems -> 10 unique questions total
+    bank = []
+    for i in range(1, 11):
+        bank.append(
+            {
+                "id": f"b_{i}",
+                "topic_id": "ch1",
+                "topic_title": "Chương 1",
+                "question": f"Câu hỏi duy nhất số {i} về kiến thức chuyên ngành?",
+                "options": [f"Đáp án A{i}", f"Đáp án B{i}", f"Đáp án C{i}", f"Đáp án D{i}"],
+                "correct_index": 0,
+                "has_verified_answer": True,
+                "explanation": "Giải thích chuẩn",
+                "source_excerpt": "Chương 1",
+            }
+        )
+    # Inject 2 duplicate stems with different IDs
+    bank.append({**bank[0], "id": "b_dup_1", "has_verified_answer": False})
+    bank.append({**bank[1], "id": "b_dup_2", "has_verified_answer": False})
+
+    topics = [{"id": "ch1", "title": "Chương 1", "question_count": 5, "enabled": True}]
+
+    # Generating 2 sets of 5 from this 12-row (10-unique) bank MUST yield 10 completely distinct stems
+    sets, note = ai_service.sample_batch_quizzes_from_mcq_bank(bank, topics, num_sets=2)
+    stems_all = [ai_service.normalize_question_key(q["question"]) for s in sets for q in s]
+    assert len(stems_all) == len(set(stems_all)) == 10
+    assert note == ""
+
+    # Generating a single quiz of 5 while excluding sets[0] MUST pick the other 5 unused questions (0% overlap!)
+    q_second = ai_service.sample_quiz_from_mcq_bank(bank, topics, exclude_questions=sets[0])
+    stems_1 = {ai_service.normalize_question_key(q["question"]) for q in sets[0]}
+    stems_2 = {ai_service.normalize_question_key(q["question"]) for q in q_second}
+    assert len(stems_1 & stems_2) == 0
+    assert len(stems_2) == 5
+
+
+
 
 
 

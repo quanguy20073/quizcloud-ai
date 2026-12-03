@@ -142,7 +142,137 @@ Quy tắc BẮT BUỘC:
 3. Ngôn ngữ rõ ràng, chuẩn ngữ pháp tiếng Việt (Unicode NFC), KHÔNG ghi A./B./C./D. vào đầu phần tử trong `options`.
 4. Mỗi câu có ĐÚNG 4 phương án riêng biệt, chỉ 1 đáp án đúng, phân bổ đều vị trí đúng (0, 1, 2, 3).
 5. `explanation` CHỈ giải thích vì sao đáp án đúng là chính xác: viết rõ ràng, súc tích, chuẩn kiến thức trong 2–4 câu (in đậm từ khóa cốt lõi bằng **...**), TUYỆT ĐỐI KHÔNG giải thích các đáp án sai và KHÔNG ghi chữ cái A/B/C/D (vì đáp án có thể bị xáo trộn).
-6. `source_excerpt` ghi rõ tên mục/chương hoặc trích dẫn ý căn cứ trong tài liệu (8–20 từ)."""
+6. `source_excerpt` ghi rõ tên mục/chương hoặc trích dẫn ý căn cứ trong tài liệu (8–20 từ).
+7. CHỐNG TRÙNG LẶP TUYỆT ĐỐI: Mọi câu hỏi trong đề phải hỏi về các ý/khía cạnh/tình huống KHÁC NHAU; TUYỆT ĐỐI KHÔNG lặp lại hoặc chỉ đổi cách diễn đạt các câu đã có trong danh sách câu hỏi cần tránh hay giữa các câu trong cùng một đề."""
+
+
+_VI_STOPWORDS = {
+    "là", "của", "và", "các", "một", "những", "trong", "được", "có", "nào",
+    "sau", "đây", "khi", "về", "cho", "với", "theo", "tại", "như", "câu",
+    "hỏi", "đáp", "án", "đúng", "sai", "không", "hay", "hoặc", "từ", "đến",
+    "trên", "dưới", "này", "đó", "bằng", "nhất", "hãy", "chọn", "phát",
+    "biểu", "nhận", "định", "khẳng", "nêu", "gì", "sao", "vì", "để", "mà",
+    "cũng", "đã", "đang", "sẽ", "bị", "do", "bởi", "ra", "vào", "lên", "xuống",
+}
+
+
+def normalize_question_key(text: str) -> str:
+    """Normalize a question stem or answer text for reliable Vietnamese duplicate detection."""
+    cleaned = unicodedata.normalize("NFC", str(text or "")).lower().strip()
+    cleaned = re.sub(r"^(?:câu|bài|question)\s*\d+\s*[\.\:\)\-]?\s*", "", cleaned)
+    cleaned = re.sub(r"^\d+\s*[\.\:\)\-]\s*", "", cleaned)
+    cleaned = re.sub(r"[^\w\s]", " ", cleaned, flags=re.UNICODE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def _question_tokens(text: str) -> set[str]:
+    norm = normalize_question_key(text)
+    if not norm:
+        return set()
+    return {tok for tok in norm.split(" ") if len(tok) >= 2 and tok not in _VI_STOPWORDS}
+
+
+def _extract_correct_answer_text(q: Dict[str, Any]) -> str:
+    opts = q.get("options") or []
+    try:
+        idx = int(q.get("correct_index", -1))
+    except (TypeError, ValueError):
+        idx = -1
+    if 0 <= idx < len(opts):
+        return str(opts[idx] or "")
+    return ""
+
+
+class QuestionDeduplicator:
+    """Detects exact duplicates, near-duplicates, and same-answer paraphrased duplicates."""
+
+    def __init__(self, initial_questions: Optional[List[Dict[str, Any]]] = None) -> None:
+        self.exact_keys: set[str] = set()
+        self.entries: List[tuple[set[str], str]] = []
+        self.avoid_by_topic: Dict[str, List[str]] = {}
+        self.avoid_all: List[str] = []
+        if initial_questions:
+            for item in initial_questions:
+                self.add_question_dict(item)
+
+    def is_duplicate(self, question_text: str, correct_answer: str = "") -> bool:
+        key = normalize_question_key(question_text)
+        if not key:
+            return True
+        if key in self.exact_keys:
+            return True
+
+        tokens = _question_tokens(question_text)
+        ans_key = normalize_question_key(correct_answer)
+        if not tokens:
+            return False
+
+        for prev_tokens, prev_ans in self.entries:
+            if not prev_tokens:
+                continue
+            inter = len(tokens & prev_tokens)
+            if inter == 0:
+                continue
+            union = len(tokens | prev_tokens)
+            jaccard = inter / union if union else 0.0
+            min_len = min(len(tokens), len(prev_tokens))
+            overlap = inter / min_len if min_len else 0.0
+
+            # Direct near-duplicate wording
+            if jaccard >= 0.68:
+                return True
+            if min_len >= 5 and overlap >= 0.80 and jaccard >= 0.55:
+                return True
+            # Paraphrased question asking for the exact same answer
+            if ans_key and len(ans_key) >= 4 and ans_key == prev_ans and (jaccard >= 0.48 or (min_len >= 4 and overlap >= 0.65)):
+                return True
+        return False
+
+    def add(self, question_text: str, correct_answer: str = "", topic_id: str = "") -> None:
+        key = normalize_question_key(question_text)
+        if not key:
+            return
+        self.exact_keys.add(key)
+        tokens = _question_tokens(question_text)
+        ans_key = normalize_question_key(correct_answer)
+        self.entries.append((tokens, ans_key))
+
+        short_stem = clean_vietnamese_text(str(question_text or "")).strip()
+        if len(short_stem) > 110:
+            short_stem = short_stem[:107].rstrip() + "…"
+        if short_stem:
+            self.avoid_all.append(short_stem)
+            if topic_id:
+                self.avoid_by_topic.setdefault(topic_id, []).append(short_stem)
+
+    def add_question_dict(self, q: Dict[str, Any]) -> None:
+        self.add(
+            question_text=str(q.get("question") or ""),
+            correct_answer=_extract_correct_answer_text(q),
+            topic_id=str(q.get("topic_id") or ""),
+        )
+
+    def format_avoid_list(self, topic_ids: Optional[List[str]] = None, max_items: int = 60) -> List[str]:
+        selected: List[str] = []
+        seen_local: set[str] = set()
+
+        def _push(items: List[str]) -> None:
+            # Prefer most recent items first while keeping chronological readability
+            for s in reversed(items):
+                if len(selected) >= max_items:
+                    break
+                if s not in seen_local:
+                    seen_local.add(s)
+                    selected.append(s)
+
+        if topic_ids:
+            for tid in topic_ids:
+                _push(self.avoid_by_topic.get(tid, []))
+        if len(selected) < max_items:
+            _push(self.avoid_all)
+        selected.reverse()
+        return selected
 
 
 def _parse_json_output(raw_text: Optional[str]) -> Dict[str, Any]:
@@ -160,14 +290,24 @@ def _strip_option_prefix(opt: str) -> str:
     return re.sub(r"^[A-Da-d][\.\)\:\-]\s+", "", text).strip()
 
 
-def _smart_sample_for_outline(full_text: str, max_chars: int = 24000) -> str:
-    """Sample beginning, headings/middle, and end so AI sees the entire structure fast without huge token bloat."""
+def _smart_sample_for_outline(full_text: str, max_chars: int = 24000, window_shift: int = 0) -> str:
+    """Sample beginning, shifted middle window, and end so AI explores the full document across sets."""
     if len(full_text) <= max_chars:
         return full_text
-    head = full_text[:10000]
-    mid_start = len(full_text) // 2 - 4000
-    mid = full_text[max(10000, mid_start) : max(10000, mid_start) + 8000]
-    tail = full_text[-6000:]
+    head_len = int(max_chars * 0.36)
+    mid_len = int(max_chars * 0.38)
+    tail_len = max_chars - head_len - mid_len
+
+    head = full_text[:head_len]
+    avail_mid = max(1, len(full_text) - head_len - tail_len - mid_len)
+    if window_shift <= 0:
+        mid_start = head_len + avail_mid // 2
+    else:
+        # Cycle middle window cleanly through different slices of long documents
+        slot = (window_shift % 5) / 4.0
+        mid_start = head_len + int(avail_mid * slot)
+    mid = full_text[mid_start : mid_start + mid_len]
+    tail = full_text[-tail_len:]
     return f"{head}\n\n[... phần giữa tài liệu ...]\n\n{mid}\n\n[... phần cuối tài liệu ...]\n\n{tail}"
 
 
@@ -364,14 +504,33 @@ def build_blueprint_from_mcq_bank(bundle: ParsedDocumentBundle) -> Dict[str, Any
     }
 
 
+def _deduplicate_bank_questions(question_bank: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Collapse duplicate stems inside an uploaded MCQ bank, preferring verified-answer entries."""
+    by_key: Dict[str, Dict[str, Any]] = {}
+    ordered_keys: List[str] = []
+    for q in question_bank:
+        key = normalize_question_key(str(q.get("question") or ""))
+        if not key:
+            continue
+        existing = by_key.get(key)
+        if existing is None:
+            by_key[key] = q
+            ordered_keys.append(key)
+        elif not existing.get("has_verified_answer") and q.get("has_verified_answer"):
+            by_key[key] = q
+    return [by_key[k] for k in ordered_keys]
+
+
 def sample_batch_quizzes_from_mcq_bank(
     question_bank: List[Dict[str, Any]],
     topics: List[Dict[str, Any]],
     num_sets: int = 1,
+    exclude_questions: Optional[List[Dict[str, Any]]] = None,
 ) -> tuple[List[List[Dict[str, Any]]], str]:
     """
     Create `num_sets` completely non-overlapping (0% duplicate) quizzes from the parsed MCQ bank,
-    matching the user's per-topic question counts as closely as mathematically possible.
+    matching the user's per-topic question counts as closely as mathematically possible and
+    strictly prioritizing questions not yet used in existing folder quizzes.
     """
     active_topics = [t for t in topics if t.get("enabled", True) and int(t.get("question_count", 0)) > 0]
     if not active_topics:
@@ -380,36 +539,66 @@ def sample_batch_quizzes_from_mcq_bank(
     per_set_total = sum(int(t["question_count"]) for t in active_topics)
     total_needed = per_set_total * num_sets
 
+    # Deduplicate source bank itself so repeated questions in the uploaded file never enter twice
+    clean_bank = _deduplicate_bank_questions(question_bank)
+    excluded_keys = {
+        normalize_question_key(str(item.get("question") or ""))
+        for item in (exclude_questions or [])
+        if item.get("question")
+    }
+    excluded_keys.discard("")
+
     # Pool from enabled topics first; also track full bank fallback
     enabled_ids = {t["id"] for t in active_topics}
-    enabled_pool = [q for q in question_bank if q["topic_id"] in enabled_ids]
-    usable_pool = enabled_pool if len(enabled_pool) >= total_needed else list(question_bank)
+    enabled_pool = [q for q in clean_bank if q["topic_id"] in enabled_ids]
+    usable_pool = enabled_pool if len(enabled_pool) >= total_needed else list(clean_bank)
 
     if total_needed > len(usable_pool):
         max_sets = max(1, len(usable_pool) // max(1, per_set_total))
         max_per_set = max(1, len(usable_pool) // max(1, num_sets))
         raise ValueError(
-            f"Tài liệu hiện có {len(usable_pool)} câu hỏi hợp lệ, không đủ để tạo {num_sets} đề × {per_set_total} câu "
-            f"= {total_needed} câu hoàn toàn không trùng lặp. Bạn có thể tạo tối đa {max_sets} đề "
-            f"(mỗi đề {per_set_total} câu), hoặc giảm xuống tối đa {max_per_set} câu/đề."
+            f"Tài liệu hiện có {len(usable_pool)} câu hỏi duy nhất (sau khi loại câu trùng trong file), không đủ để tạo "
+            f"{num_sets} đề × {per_set_total} câu = {total_needed} câu hoàn toàn không trùng lặp. "
+            f"Bạn có thể tạo tối đa {max_sets} đề (mỗi đề {per_set_total} câu), hoặc giảm xuống tối đa {max_per_set} câu/đề."
         )
 
-    # Pre-shuffle each topic's pool (prefer verified answers first)
-    topic_pools: Dict[str, List[Dict[str, Any]]] = {}
-    for q in question_bank:
-        topic_pools.setdefault(q["topic_id"], []).append(q)
+    def _prioritize_pool(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Order: unseen+verified -> unseen+unverified -> previously-used+verified -> previously-used+unverified."""
+        fresh_ver = [q for q in items if normalize_question_key(q.get("question", "")) not in excluded_keys and q.get("has_verified_answer")]
+        fresh_unv = [q for q in items if normalize_question_key(q.get("question", "")) not in excluded_keys and not q.get("has_verified_answer")]
+        used_ver = [q for q in items if normalize_question_key(q.get("question", "")) in excluded_keys and q.get("has_verified_answer")]
+        used_unv = [q for q in items if normalize_question_key(q.get("question", "")) in excluded_keys and not q.get("has_verified_answer")]
+        random.shuffle(fresh_ver)
+        random.shuffle(fresh_unv)
+        random.shuffle(used_ver)
+        random.shuffle(used_unv)
+        return fresh_ver + fresh_unv + used_ver + used_unv
 
+    # Pre-shuffle each topic's pool (prefer unseen + verified answers first)
+    topic_pools: Dict[str, List[Dict[str, Any]]] = {}
+    for q in clean_bank:
+        topic_pools.setdefault(q["topic_id"], []).append(q)
     for tid, items in topic_pools.items():
-        verified = [q for q in items if q.get("has_verified_answer")]
-        unverified = [q for q in items if not q.get("has_verified_answer")]
-        random.shuffle(verified)
-        random.shuffle(unverified)
-        topic_pools[tid] = verified + unverified
+        topic_pools[tid] = _prioritize_pool(items)
 
     # Prepare N empty sets
     sets_raw: List[List[tuple[Dict[str, Any], str]]] = [[] for _ in range(num_sets)]
     used_ids: set[str] = set()
+    used_stem_keys: set[str] = set()
     shortfall_notes: List[str] = []
+    reused_from_folder_count = 0
+
+    def _take_if_unique(item: Dict[str, Any]) -> bool:
+        nonlocal reused_from_folder_count
+        stem_key = normalize_question_key(str(item.get("question") or ""))
+        if item["id"] in used_ids or (stem_key and stem_key in used_stem_keys):
+            return False
+        used_ids.add(item["id"])
+        if stem_key:
+            used_stem_keys.add(stem_key)
+            if stem_key in excluded_keys:
+                reused_from_folder_count += 1
+        return True
 
     # Round-robin draw per topic so every set receives an even share without any overlap
     for t in active_topics:
@@ -420,19 +609,18 @@ def sample_batch_quizzes_from_mcq_bank(
         if len(pool) < total_t_need:
             shortfall_notes.append(f"{t['title']} (có {len(pool)}/{total_t_need} câu)")
         cursor = 0
-        for round_idx in range(need_per_set):
+        for _round_idx in range(need_per_set):
             for s_idx in range(num_sets):
-                if cursor < len(pool):
+                while cursor < len(pool):
                     item = pool[cursor]
                     cursor += 1
-                    used_ids.add(item["id"])
-                    sets_raw[s_idx].append((item, clean_vietnamese_text(t["title"])))
+                    if _take_if_unique(item):
+                        sets_raw[s_idx].append((item, clean_vietnamese_text(t["title"])))
+                        break
 
-    # Top up any set that fell short from unused questions (preferring enabled chapters first, zero overlap!)
-    remaining_enabled = [q for q in enabled_pool if q["id"] not in used_ids]
-    remaining_other = [q for q in question_bank if q["id"] not in used_ids and q["topic_id"] not in enabled_ids]
-    random.shuffle(remaining_enabled)
-    random.shuffle(remaining_other)
+    # Top up any set that fell short from unused questions (preferring enabled chapters + unseen first, zero overlap!)
+    remaining_enabled = _prioritize_pool([q for q in enabled_pool if q["id"] not in used_ids])
+    remaining_other = _prioritize_pool([q for q in clean_bank if q["id"] not in used_ids and q["topic_id"] not in enabled_ids])
     leftover = remaining_enabled + remaining_other
     left_cursor = 0
 
@@ -440,8 +628,8 @@ def sample_batch_quizzes_from_mcq_bank(
         while len(sets_raw[s_idx]) < per_set_total and left_cursor < len(leftover):
             item = leftover[left_cursor]
             left_cursor += 1
-            used_ids.add(item["id"])
-            sets_raw[s_idx].append((item, clean_vietnamese_text(item.get("topic_title", "Kiến thức chung"))))
+            if _take_if_unique(item):
+                sets_raw[s_idx].append((item, clean_vietnamese_text(item.get("topic_title", "Kiến thức chung"))))
 
     # Convert to clean QuizQuestion lists
     final_sets: List[List[Dict[str, Any]]] = []
@@ -463,22 +651,32 @@ def sample_batch_quizzes_from_mcq_bank(
             )
         final_sets.append(q_list)
 
-    note = ""
+    notes: List[str] = []
     if shortfall_notes:
-        note = (
+        notes.append(
             "Một số chương có ít câu hơn tổng nhu cầu của tất cả các đề ("
             + ", ".join(shortfall_notes[:3])
             + ") nên hệ thống đã bù bằng các câu chưa dùng ở chương khác để đảm bảo 100% không trùng lặp."
         )
-    return final_sets, note
+    if reused_from_folder_count > 0:
+        notes.append(
+            f"Lưu ý: Ngân hàng câu hỏi đã dùng hết câu mới chưa xuất hiện trong thư mục nên có {reused_from_folder_count} câu phải lấy lại từ đề cũ trong cùng thư mục (nhưng vẫn 0% trùng giữa các đề mới tạo lần này)."
+        )
+    return final_sets, " ".join(notes)
 
 
 def sample_quiz_from_mcq_bank(
     question_bank: List[Dict[str, Any]],
     topics: List[Dict[str, Any]],
+    exclude_questions: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Sample exact, non-duplicate, font-clean Vietnamese questions from the parsed MCQ bank per chapter."""
-    sets, _ = sample_batch_quizzes_from_mcq_bank(question_bank, topics, num_sets=1)
+    sets, _ = sample_batch_quizzes_from_mcq_bank(
+        question_bank,
+        topics,
+        num_sets=1,
+        exclude_questions=exclude_questions,
+    )
     return sets[0]
 
 
@@ -490,6 +688,7 @@ def _generate_chunk_with_ai(
     chunk_topics: List[Dict[str, Any]],
     difficulty_mix: Dict[str, int],
     custom_instructions: str = "",
+    avoid_questions: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     total_q = sum(int(t["question_count"]) for t in chunk_topics)
     easy_n = round(total_q * (difficulty_mix.get("easy", 30) / 100.0))
@@ -511,6 +710,14 @@ def _generate_chunk_with_ai(
     )
     if custom_instructions.strip():
         prompt += f"Yêu cầu thêm: {clean_vietnamese_text(custom_instructions)}\n"
+
+    if avoid_questions:
+        avoid_lines = [f"{i}. {stem}" for i, stem in enumerate(avoid_questions[:70], start=1)]
+        prompt += (
+            "\n=== CÁC CÂU HỎI ĐÃ TỒN TẠI (TUYỆT ĐỐI KHÔNG TẠO TRÙNG, KHÔNG ĐỔI TỪ NGỮ HỎI LẠI CÙNG Ý) ===\n"
+            + "\n".join(avoid_lines)
+            + "\nHãy khai thác những chi tiết, ví dụ, so sánh, điều kiện hoặc khía cạnh KHÁC trong tài liệu nguồn.\n"
+        )
 
     prompt += "\n=== TÀI LIỆU NGUỒN ===\n" + context_text
 
@@ -567,7 +774,7 @@ def _generate_chunk_with_ai(
 
 
 def _split_topics_into_fast_chunks(active_topics: List[Dict[str, Any]], max_per_chunk: int = 18) -> List[List[Dict[str, Any]]]:
-    """Split larger quizzes into balanced ~15-18 question chunks to run in parallel (~3x faster)."""
+    """Split larger quizzes into balanced ~15-18 question chunks."""
     total_q = sum(int(t["question_count"]) for t in active_topics)
     if total_q <= max_per_chunk:
         return [active_topics]
@@ -594,6 +801,29 @@ def _split_topics_into_fast_chunks(active_topics: List[Dict[str, Any]], max_per_
     return chunks
 
 
+def _group_chunks_into_disjoint_waves(chunks: List[List[Dict[str, Any]]]) -> List[List[List[Dict[str, Any]]]]:
+    """
+    Pack chunks into waves where NO two chunks in the same wave share a `topic_id`.
+    Different topics still run in parallel for speed, while chunks of the SAME topic
+    always run sequentially so later chunks explicitly avoid earlier chunks' questions.
+    """
+    waves: List[List[List[Dict[str, Any]]]] = []
+    wave_topics: List[set[str]] = []
+    for chunk in chunks:
+        c_tids = {t["id"] for t in chunk}
+        placed = False
+        for w_idx, used_tids in enumerate(wave_topics):
+            if not (c_tids & used_tids):
+                waves[w_idx].append(chunk)
+                used_tids.update(c_tids)
+                placed = True
+                break
+        if not placed:
+            waves.append([chunk])
+            wave_topics.append(set(c_tids))
+    return waves
+
+
 def generate_quiz_with_ai(
     extracted_content: str,
     title: str,
@@ -601,6 +831,10 @@ def generate_quiz_with_ai(
     difficulty_mix: Dict[str, int],
     custom_instructions: str = "",
     settings: Optional[Settings] = None,
+    avoid_questions: Optional[List[Dict[str, Any]]] = None,
+    deduplicator: Optional[QuestionDeduplicator] = None,
+    window_shift: int = 0,
+    max_topup_rounds: int = 2,
 ) -> List[Dict[str, Any]]:
     cfg = settings or get_settings()
     if not cfg.is_ai_configured:
@@ -614,37 +848,102 @@ def generate_quiz_with_ai(
     if total_questions > 100:
         raise ValueError("Mỗi lần tạo đề bằng AI tối đa 100 câu hỏi để đảm bảo chất lượng và tốc độ tốt nhất.")
 
-    # Use ultra-fast gemini-3.5-flash-lite for structured MCQ generation (5-8x faster than frontier reasoning)
+    dedup = deduplicator if deduplicator is not None else QuestionDeduplicator(avoid_questions)
     fast_model = "gemini-3.5-flash-lite"
-    context_text = _smart_sample_for_outline(extracted_content, max_chars=28000)
+    context_text = _smart_sample_for_outline(extracted_content, max_chars=28000, window_shift=window_shift)
     chunks = _split_topics_into_fast_chunks(active_topics, max_per_chunk=18)
+    waves = _group_chunks_into_disjoint_waves(chunks)
 
     client = genai.Client(api_key=cfg.effective_gemini_key)
-    if len(chunks) == 1:
-        combined = _generate_chunk_with_ai(
-            client, fast_model, context_text, title, chunks[0], difficulty_mix, custom_instructions
-        )
-    else:
-        # Run topic chunks in parallel so 40-60 questions finish in ~6-10 seconds instead of 40+ seconds!
-        def _run_chunk(idx_and_chunk: tuple[int, List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
-            c_idx, c_topics = idx_and_chunk
-            c_note = f"{custom_instructions} (Nhóm câu phần {c_idx + 1}/{len(chunks)}, không trùng lặp ý)".strip()
-            return _generate_chunk_with_ai(
-                client, fast_model, context_text, title, c_topics, difficulty_mix, c_note
-            )
+    accepted: List[Dict[str, Any]] = []
+    accepted_per_topic: Dict[str, int] = {t["id"]: 0 for t in active_topics}
+    target_per_topic: Dict[str, int] = {t["id"]: int(t["question_count"]) for t in active_topics}
 
-        with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
-            chunk_results = list(pool.map(_run_chunk, enumerate(chunks)))
-        combined = [q for part in chunk_results for q in part]
+    def _absorb(candidates: List[Dict[str, Any]], strict_caps: bool = True) -> int:
+        added = 0
+        for q in candidates:
+            tid = q["topic_id"]
+            if strict_caps and tid in target_per_topic and accepted_per_topic[tid] >= target_per_topic[tid]:
+                continue
+            ans_text = _extract_correct_answer_text(q)
+            if dedup.is_duplicate(q["question"], ans_text):
+                continue
+            dedup.add_question_dict(q)
+            accepted.append(q)
+            if tid in accepted_per_topic:
+                accepted_per_topic[tid] += 1
+            added += 1
+            if len(accepted) >= total_questions:
+                break
+        return added
+
+    for w_idx, wave in enumerate(waves):
+        if len(wave) == 1:
+            c_topics = wave[0]
+            avoid_list = dedup.format_avoid_list([t["id"] for t in c_topics], max_items=65)
+            c_note = custom_instructions
+            if len(waves) > 1:
+                c_note = f"{custom_instructions} (Đợt {w_idx + 1}/{len(waves)} — tạo câu hỏi hoàn toàn mới, không trùng ý đợt trước)".strip()
+            part = _generate_chunk_with_ai(
+                client, fast_model, context_text, title, c_topics, difficulty_mix, c_note, avoid_questions=avoid_list
+            )
+            _absorb(part, strict_caps=True)
+        else:
+            # Disjoint topics in this wave can run safely in parallel while avoiding all prior stems
+            wave_avoid_snapshots = [
+                dedup.format_avoid_list([t["id"] for t in c_topics], max_items=60)
+                for c_topics in wave
+            ]
+
+            def _run_wave_chunk(item: tuple[int, List[Dict[str, Any]], List[str]]) -> List[Dict[str, Any]]:
+                c_idx, c_topics, avoid_snap = item
+                c_note = f"{custom_instructions} (Nhóm chủ đề riêng phần {c_idx + 1}/{len(wave)}, không trùng lặp ý)".strip()
+                return _generate_chunk_with_ai(
+                    client, fast_model, context_text, title, c_topics, difficulty_mix, c_note, avoid_questions=avoid_snap
+                )
+
+            with ThreadPoolExecutor(max_workers=min(4, len(wave))) as pool:
+                wave_results = list(
+                    pool.map(
+                        _run_wave_chunk,
+                        [(i, wave[i], wave_avoid_snapshots[i]) for i in range(len(wave))],
+                    )
+                )
+            for part in wave_results:
+                _absorb(part, strict_caps=True)
+
+    # Targeted deficit top-up: if any duplicates were filtered out, request ONLY the missing count
+    for retry_idx in range(max_topup_rounds):
+        deficit_topics = [
+            {**t, "question_count": target_per_topic[t["id"]] - accepted_per_topic[t["id"]]}
+            for t in active_topics
+            if target_per_topic[t["id"]] - accepted_per_topic[t["id"]] > 0
+        ]
+        if not deficit_topics:
+            break
+        deficit_chunks = _split_topics_into_fast_chunks(deficit_topics, max_per_chunk=18)
+        gained_this_round = 0
+        for d_chunk in deficit_chunks:
+            avoid_list = dedup.format_avoid_list([t["id"] for t in d_chunk], max_items=70)
+            retry_note = (
+                f"{custom_instructions}\n"
+                f"[BỔ SUNG CÂU MỚI LẦN {retry_idx + 1}]: Các câu trùng đã bị loại. Hãy khai thác chi tiết sâu hơn, ví dụ thực tế, tình huống hoặc so sánh CHƯA từng xuất hiện trong danh sách tránh."
+            ).strip()
+            part = _generate_chunk_with_ai(
+                client, fast_model, context_text, title, d_chunk, difficulty_mix, retry_note, avoid_questions=avoid_list
+            )
+            gained_this_round += _absorb(part, strict_caps=True)
+        if gained_this_round == 0:
+            break
 
     # Re-index cleanly q_1..q_N
-    for idx, q in enumerate(combined, start=1):
+    for idx, q in enumerate(accepted, start=1):
         q["id"] = f"q_{idx}"
 
-    if not combined:
-        raise ValueError("AI không sinh được câu hỏi nào từ tài liệu. Vui lòng thử lại với nội dung rõ hơn.")
+    if not accepted:
+        raise ValueError("AI không sinh được câu hỏi mới (không trùng lặp) từ tài liệu. Hãy thử bổ sung thêm nội dung tài liệu hoặc giảm số lượng đề.")
 
-    return combined
+    return accepted
 
 
 def generate_batch_quizzes_with_ai(
@@ -655,33 +954,61 @@ def generate_batch_quizzes_with_ai(
     num_sets: int,
     custom_instructions: str = "",
     settings: Optional[Settings] = None,
-) -> List[List[Dict[str, Any]]]:
-    """Generate multiple distinct AI exam sets in parallel using distinct pedagogical angles per set."""
+    avoid_questions: Optional[List[Dict[str, Any]]] = None,
+) -> tuple[List[List[Dict[str, Any]]], str]:
+    """
+    Generate `num_sets` genuinely distinct AI exam sets sequentially with a shared
+    QuestionDeduplicator so Set k explicitly avoids every question from Sets 1..k-1
+    and any existing quizzes in the target folder.
+    """
     angles = [
-        "tập trung vào định nghĩa cốt lõi, bản chất khái niệm và phân loại cơ bản",
-        "tập trung vào mối quan hệ nguyên nhân–kết quả, so sánh điểm giống/khác nhau",
-        "tập trung vào tình huống vận dụng thực tế, ví dụ minh họa và nhận diện nhận định sai",
-        "tập trung vào các chi tiết quan trọng, điều kiện áp dụng, quy luật và hệ quả",
-        "tập trung vào tổng hợp liên hệ giữa các ý chính và câu hỏi phủ định (KHÔNG đúng / ngoại trừ)",
+        "tập trung vào định nghĩa cốt lõi, bản chất khái niệm và thuật ngữ nền tảng",
+        "tập trung vào mối quan hệ nguyên nhân–kết quả, so sánh điểm giống và khác nhau",
+        "tập trung vào tình huống vận dụng thực tế, ví dụ minh họa và xử lý bài toán cụ thể",
+        "tập trung vào điều kiện áp dụng, quy luật, nguyên tắc và hệ quả quan trọng",
+        "tập trung vào câu hỏi phủ định (KHÔNG đúng / ngoại trừ) và nhận diện nhận định sai lệch",
+        "tập trung vào phân loại, cấu trúc thành phần, thứ tự quy trình và vai trò từng bước",
+        "tập trung vào chi tiết đặc thù, ngoại lệ, giới hạn và mốc/thông số trong tài liệu",
+        "tập trung vào liên kết tổng hợp giữa nhiều ý/phần kiến thức trong cùng chủ đề",
+        "tập trung vào ý nghĩa, tác động, ưu điểm – hạn chế và tiêu chí đánh giá",
+        "tập trung vào các lỗi sai thường gặp, sắc thái phân biệt giữa hai khái niệm dễ nhầm lẫn",
     ]
 
-    def _make_set(s_idx: int) -> List[Dict[str, Any]]:
+    active_topics = [t for t in topics if t.get("enabled", True) and int(t.get("question_count", 0)) > 0]
+    expected_per_set = sum(int(t["question_count"]) for t in active_topics)
+
+    shared_dedup = QuestionDeduplicator(avoid_questions)
+    sets: List[List[Dict[str, Any]]] = []
+    shortfall_sets = 0
+
+    for s_idx in range(num_sets):
         angle = angles[s_idx % len(angles)]
         extra = (
             f"{custom_instructions}\n"
-            f"[BỘ ĐỀ SỐ {s_idx + 1}/{num_sets}]: Hãy ra các câu hỏi MỚI HOÀN TOÀN theo hướng {angle}."
+            f"[BỘ ĐỀ SỐ {s_idx + 1}/{num_sets}]: Hãy ra các câu hỏi MỚI HOÀN TOÀN theo hướng {angle}. Tuyệt đối không lặp lại câu hỏi hay ý hỏi của các đề trước."
         ).strip()
-        return generate_quiz_with_ai(
+        qs = generate_quiz_with_ai(
             extracted_content=extracted_content,
             title=f"{title} — Đề số {s_idx + 1:02d}" if num_sets > 1 else title,
             topics=topics,
             difficulty_mix=difficulty_mix,
             custom_instructions=extra,
             settings=settings,
+            deduplicator=shared_dedup,
+            window_shift=s_idx,
+            max_topup_rounds=2,
         )
+        if len(qs) < expected_per_set:
+            shortfall_sets += 1
+        sets.append(qs)
 
-    with ThreadPoolExecutor(max_workers=min(4, num_sets)) as pool:
-        return list(pool.map(_make_set, range(num_sets)))
+    note = ""
+    if shortfall_sets > 0:
+        note = (
+            f"Hệ thống đã tự động lọc bỏ toàn bộ câu trùng lặp giữa {num_sets} đề; "
+            f"do dung lượng tài liệu nguồn có hạn nên có {shortfall_sets} đề ít câu hơn mức yêu cầu để giữ nguyên tắc 0% trùng lặp."
+        )
+    return sets, note
 
 
 # ==============================================================================
@@ -1016,6 +1343,7 @@ def demo_analyze_uploaded_bundle(bundle: ParsedDocumentBundle) -> Dict[str, Any]
 def demo_generate_quiz(
     extracted_content: str,
     topics: List[Dict[str, Any]],
+    set_offset: int = 0,
 ) -> List[Dict[str, Any]]:
     """Generate clean Vietnamese demo questions strictly respecting user's topic counts."""
     active_topics = [t for t in topics if t.get("enabled", True) and int(t.get("question_count", 0)) > 0]
@@ -1035,9 +1363,11 @@ def demo_generate_quiz(
         for t in active_topics:
             need = int(t["question_count"])
             pool = by_topic.get(t["id"]) or DEMO_QUESTION_BANK
+            start_pos = (set_offset * need) % max(1, len(pool))
             for i in range(need):
-                base = dict(pool[i % len(pool)])
-                suffix = f" (Biến thể #{i // len(pool) + 1})" if i >= len(pool) else ""
+                abs_idx = set_offset * need + i
+                base = dict(pool[(start_pos + i) % len(pool)])
+                suffix = f" (Biến thể #{abs_idx // len(pool) + 1})" if abs_idx >= len(pool) else ""
                 results.append(
                     {
                         "id": f"q_{q_counter}",
@@ -1068,7 +1398,8 @@ def demo_generate_quiz(
         ]
 
     diffs = ["easy", "medium", "hard"]
-    sent_idx = 0
+    total_per_set = sum(int(t["question_count"]) for t in active_topics)
+    sent_idx = set_offset * total_per_set
     for t in active_topics:
         need = int(t["question_count"])
         for i in range(need):
@@ -1088,7 +1419,7 @@ def demo_generate_quiz(
                     "topic_id": t["id"],
                     "topic_title": t["title"],
                     "difficulty": diffs[i % 3],
-                    "question": f"[Chế độ dùng thử] Theo tài liệu trong phần \"{t['title']}\", phát biểu nào sau đây là chính xác?",
+                    "question": f"[Chế độ dùng thử] Theo tài liệu trong phần \"{t['title']}\", phát biểu nào sau đây là chính xác? (Ý #{sent_idx})",
                     "options": options,
                     "correct_index": correct_pos,
                     "explanation": f"Tài liệu gốc nêu rõ: \"{fact}\". (Hãy thêm GEMINI_API_KEY vào .env để AI tạo câu hỏi trắc nghiệm chuyên sâu hơn.)",

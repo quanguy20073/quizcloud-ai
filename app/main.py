@@ -1027,32 +1027,24 @@ def generate_batch_quizzes(
     if active_count > max_q:
         raise HTTPException(status_code=400, detail=f"Tối đa {max_q} câu hỏi cho mỗi bộ đề.")
 
+    existing_questions = [
+        q_item
+        for ex_q in existing_in_folder
+        for q_item in (ex_q.get("questions") or [])
+        if q_item.get("question")
+    ]
+
     note = ""
     question_sets: List[List[Dict[str, Any]]] = []
 
     try:
         if question_bank:
-            # Prefer unused questions if appending to an existing folder that already holds sets from the same bank
-            bank_for_sampling = question_bank
-            if existing_in_folder:
-                used_stems = {
-                    str(q_item.get("question") or "").strip().lower()
-                    for ex_q in existing_in_folder
-                    for q_item in (ex_q.get("questions") or [])
-                    if q_item.get("question")
-                }
-                if used_stems:
-                    unused = [
-                        q_item
-                        for q_item in question_bank
-                        if str(q_item.get("question") or "").strip().lower() not in used_stems
-                    ]
-                    if len(unused) >= active_count * num_sets:
-                        bank_for_sampling = unused
+            # Always prioritize questions not yet used in existing folder quizzes + collapse bank duplicates
             question_sets, note = sample_batch_quizzes_from_mcq_bank(
-                question_bank=bank_for_sampling,
+                question_bank=question_bank,
                 topics=topic_dicts,
                 num_sets=num_sets,
+                exclude_questions=existing_questions,
             )
         elif settings.is_ai_configured and not body.use_demo:
             if num_sets > 10:
@@ -1060,7 +1052,7 @@ def generate_batch_quizzes(
                     status_code=400,
                     detail="Với tài liệu giáo trình cần AI tự biên soạn mới, mỗi lần tạo tối đa 10 bộ đề để đảm bảo tốc độ và không trùng lặp.",
                 )
-            question_sets = generate_batch_quizzes_with_ai(
+            question_sets, note = generate_batch_quizzes_with_ai(
                 extracted_content=bp["extracted_content"],
                 title=body.title,
                 topics=topic_dicts,
@@ -1068,6 +1060,7 @@ def generate_batch_quizzes(
                 num_sets=num_sets,
                 custom_instructions=body.custom_instructions,
                 settings=settings,
+                avoid_questions=existing_questions,
             )
         elif settings.allow_demo_mode:
             if num_sets > 3:
@@ -1075,8 +1068,14 @@ def generate_batch_quizzes(
                     status_code=400,
                     detail="Tài liệu mẫu chỉ có 12 câu (tối đa 3 bộ đề nhỏ). Hãy tải file ngân hàng câu hỏi thật hoặc gắn Gemini API Key để tạo nhiều bộ đề.",
                 )
-            for _ in range(num_sets):
-                question_sets.append(demo_generate_quiz(extracted_content=bp["extracted_content"], topics=topic_dicts))
+            for s_idx in range(num_sets):
+                question_sets.append(
+                    demo_generate_quiz(
+                        extracted_content=bp["extracted_content"],
+                        topics=topic_dicts,
+                        set_offset=s_idx,
+                    )
+                )
         else:
             raise HTTPException(status_code=503, detail="Chưa cấu hình GEMINI_API_KEY.")
     except ValueError as exc:
@@ -1167,11 +1166,20 @@ def generate_quiz(
     if active_count > max_q:
         raise HTTPException(status_code=400, detail=f"Tối đa {max_q} câu hỏi cho mỗi bộ đề.")
 
+    existing_in_folder = storage.list_quizzes_in_folder(folder["id"])
+    existing_questions = [
+        q_item
+        for ex_q in existing_in_folder
+        for q_item in (ex_q.get("questions") or [])
+        if q_item.get("question")
+    ]
+
     try:
         if question_bank:
             questions = sample_quiz_from_mcq_bank(
                 question_bank=question_bank,
                 topics=topic_dicts,
+                exclude_questions=existing_questions,
             )
         elif settings.is_ai_configured and not body.use_demo:
             questions = generate_quiz_with_ai(
@@ -1181,11 +1189,13 @@ def generate_quiz(
                 difficulty_mix=body.difficulty_mix.model_dump(),
                 custom_instructions=body.custom_instructions,
                 settings=settings,
+                avoid_questions=existing_questions,
             )
         elif settings.allow_demo_mode:
             questions = demo_generate_quiz(
                 extracted_content=bp["extracted_content"],
                 topics=topic_dicts,
+                set_offset=len(existing_in_folder),
             )
         else:
             raise HTTPException(status_code=503, detail="Chưa cấu hình GEMINI_API_KEY.")
