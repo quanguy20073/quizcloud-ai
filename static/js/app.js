@@ -281,10 +281,36 @@ function clearExamTimer() {
   }
 }
 
-function setHash(hash) {
-  if (window.location.hash !== hash) {
-    window.history.replaceState(null, "", `${window.location.pathname}${hash}`);
+let _historyNavDepth = 0;
+let _navSeq = 0;
+
+function setHash(hash, { replace = false } = {}) {
+  const normalized = hash || "";
+  if (window.location.hash === normalized) return;
+  const targetUrl = `${window.location.pathname}${window.location.search}${normalized}`;
+  if (replace || _historyNavDepth > 0) {
+    window.history.replaceState({ hash: normalized }, "", targetUrl);
+  } else {
+    window.history.pushState({ hash: normalized }, "", targetUrl);
   }
+}
+
+function buildMistakesHash(scope = {}) {
+  const params = new URLSearchParams();
+  if (scope && scope.folderId) params.set("folder", scope.folderId);
+  if (scope && scope.shareCode) params.set("share", scope.shareCode);
+  if (scope && scope.quizId) params.set("quiz", scope.quizId);
+  const qs = params.toString();
+  return qs ? `#/mistakes?${qs}` : "#/mistakes";
+}
+
+function parseMistakesScope(queryStr = "") {
+  const params = new URLSearchParams(queryStr);
+  const scope = {};
+  if (params.get("folder")) scope.folderId = params.get("folder");
+  if (params.get("share")) scope.shareCode = params.get("share");
+  if (params.get("quiz")) scope.quizId = params.get("quiz");
+  return scope;
 }
 
 function isGuest() {
@@ -346,85 +372,130 @@ async function refreshPublicCatalog() {
   return state.publicCatalog;
 }
 
-async function restoreFromRoute() {
+async function restoreFromRoute({ fromHistory = false, replace = false } = {}) {
   clearExamTimer();
-
-  // If user arrived via /f/{share_code}
-  if (state.sharedFolderCode && !window.location.hash) {
-    await openSharedFolderView(state.sharedFolderCode);
-    return;
-  }
-
-  // If user arrived via /s/{share_code}
-  if (state.sharedCode && !window.location.hash) {
-    try {
-      const quiz = await api.getSharedQuiz(state.sharedCode);
-      await openQuizDetail(quiz.id, quiz);
-      return;
-    } catch (err) {
-      showToast(err.message, "error");
-    }
-  }
-
-  const hash = window.location.hash || "#/dashboard";
-  const [route, param] = hash.replace(/^#\/?/, "").split("/");
+  const seq = ++_navSeq;
+  const useHistoryGuard = fromHistory || replace;
+  if (useHistoryGuard) _historyNavDepth += 1;
 
   try {
-    if (route === "free") {
-      await openFreeAccessPortal();
+    // If user arrived via /f/{share_code}
+    if (state.sharedFolderCode && !window.location.hash) {
+      await openSharedFolderView(state.sharedFolderCode);
       return;
     }
-    if (route === "mistakes") {
-      await openMistakesView(state.sharedFolderCode ? { shareCode: state.sharedFolderCode } : {});
-      return;
+
+    // If user arrived via /s/{share_code}
+    if (state.sharedCode && !window.location.hash) {
+      try {
+        const quiz = await api.getSharedQuiz(state.sharedCode);
+        if (seq !== _navSeq) return;
+        await openQuizDetail(quiz.id, quiz);
+        return;
+      } catch (err) {
+        if (seq !== _navSeq) return;
+        showToast(err.message, "error");
+      }
     }
-    if (route === "shared-folder" && param) {
-      await openSharedFolderView(param);
-      return;
+
+    const rawHash = window.location.hash || "#/dashboard";
+    const hashBody = rawHash.replace(/^#\/?/, "");
+    const qMarkIdx = hashBody.indexOf("?");
+    const pathPart = qMarkIdx >= 0 ? hashBody.slice(0, qMarkIdx) : hashBody;
+    const queryPart = qMarkIdx >= 0 ? hashBody.slice(qMarkIdx + 1) : "";
+    const [route, param] = pathPart.split("/");
+
+    try {
+      if (route === "free") {
+        state.sharedFolderCode = null;
+        await openFreeAccessPortal();
+        return;
+      }
+      if (route === "mistakes") {
+        const scope = queryPart
+          ? parseMistakesScope(queryPart)
+          : state.sharedFolderCode
+            ? { shareCode: state.sharedFolderCode }
+            : {};
+        await openMistakesView(scope);
+        return;
+      }
+      if (route === "shared-folder" && param) {
+        await openSharedFolderView(param);
+        return;
+      }
+      if (route === "quiz" && param) {
+        await openQuizDetail(param);
+        return;
+      }
+      if (route === "exam" && param) {
+        if (param.startsWith("drill_")) {
+          if (state.examAttempt && state.examAttempt.id === param && state.examQuiz) {
+            enterExamPlayer(state.examQuiz, state.examAttempt);
+            return;
+          }
+          await openMistakesView(state.mistakesScope || {});
+          return;
+        }
+        await resumeExamById(param);
+        return;
+      }
+      if (route === "result" && param) {
+        if (param.startsWith("drill_")) {
+          if (state.resultData && state.resultData.attempt && state.resultData.attempt.id === param) {
+            state.view = "result";
+            render();
+            return;
+          }
+          await openMistakesView(state.mistakesScope || {});
+          return;
+        }
+        await openAttemptResult(param);
+        return;
+      }
+      if (isGuest()) {
+        await openFreeAccessPortal();
+        return;
+      }
+      if (route === "create") {
+        state.sidebarOpen = false;
+        state.view = "create";
+        setHash("#/create", { replace: true });
+        render();
+        return;
+      }
+      if (route === "blueprint" && param) {
+        const bp = await api.getBlueprint(param);
+        if (seq !== _navSeq) return;
+        loadBlueprintIntoEditor(bp);
+        state.view = "blueprint";
+        setHash(`#/blueprint/${bp.id}`, { replace: true });
+        render();
+        return;
+      }
+      if (route === "folder" && param) {
+        state.selectedFolderId = state.folders.some((f) => f.id === param) ? param : "";
+      } else {
+        state.selectedFolderId = "";
+      }
+    } catch (err) {
+      if (seq !== _navSeq) return;
+      showToast(`Không khôi phục được phiên trước: ${err.message}`, "error");
     }
-    if (route === "quiz" && param) {
-      await openQuizDetail(param);
-      return;
-    }
-    if (route === "exam" && param) {
-      await resumeExamById(param);
-      return;
-    }
-    if (route === "result" && param) {
-      await openAttemptResult(param);
-      return;
-    }
+
+    if (seq !== _navSeq) return;
     if (isGuest()) {
       await openFreeAccessPortal();
       return;
     }
-    if (route === "create") {
-      state.view = "create";
-      render();
-      return;
-    }
-    if (route === "blueprint" && param) {
-      const bp = await api.getBlueprint(param);
-      loadBlueprintIntoEditor(bp);
-      state.view = "blueprint";
-      render();
-      return;
-    }
-    if (route === "folder" && param) {
-      state.selectedFolderId = state.folders.some((f) => f.id === param) ? param : "";
-    }
-  } catch (err) {
-    showToast(`Không khôi phục được phiên trước: ${err.message}`, "error");
-  }
 
-  if (isGuest()) {
-    await openFreeAccessPortal();
-    return;
+    state.sidebarOpen = false;
+    state.view = "dashboard";
+    setHash(state.selectedFolderId ? `#/folder/${state.selectedFolderId}` : "#/dashboard", { replace: true });
+    render();
+  } finally {
+    if (useHistoryGuard) _historyNavDepth = Math.max(0, _historyNavDepth - 1);
   }
-
-  state.view = "dashboard";
-  setHash(state.selectedFolderId ? `#/folder/${state.selectedFolderId}` : "#/dashboard");
-  render();
 }
 
 function loadBlueprintIntoEditor(bp) {
@@ -460,8 +531,10 @@ function loadBlueprintIntoEditor(bp) {
 
 async function openSharedFolderView(shareCode) {
   clearExamTimer();
+  const seq = ++_navSeq;
   try {
     const data = await api.getSharedFolder(shareCode);
+    if (seq !== _navSeq) return;
     if (!data.locked && data.access_token) {
       setFolderAccessToken(data.access_token);
     }
@@ -471,17 +544,21 @@ async function openSharedFolderView(shareCode) {
     setHash(`#/shared-folder/${shareCode}`);
     render();
   } catch (err) {
+    if (seq !== _navSeq) return;
     showToast(err.message, "error");
     state.view = "dashboard";
-    setHash("#/dashboard");
+    setHash("#/dashboard", { replace: true });
     render();
   }
 }
 
 async function openQuizDetail(quizId, preloadedQuiz = null) {
   clearExamTimer();
+  const seq = ++_navSeq;
   const quiz = preloadedQuiz || (await api.getQuiz(quizId));
+  if (seq !== _navSeq) return;
   const attempts = await api.listQuizAttempts(quiz.id);
+  if (seq !== _navSeq) return;
   state.activeQuiz = quiz;
   state.activeQuizAttempts = attempts;
   state.launchOpts = {
@@ -497,17 +574,21 @@ async function openQuizDetail(quizId, preloadedQuiz = null) {
 
 async function resumeExamById(attemptId) {
   clearExamTimer();
+  const seq = ++_navSeq;
   const attempt = await api.getAttempt(attemptId);
+  if (seq !== _navSeq) return;
   if (attempt.status === "submitted") {
-    await openAttemptResult(attempt.id);
+    await openAttemptResult(attempt.id, { replace: true });
     return;
   }
   const quiz = await api.getQuiz(attempt.quiz_id);
+  if (seq !== _navSeq) return;
   enterExamPlayer(quiz, attempt);
 }
 
 function enterExamPlayer(quiz, attempt) {
   clearExamTimer();
+  ++_navSeq;
   state.examQuiz = quiz;
   state.examAttempt = attempt;
   state.examIndex = 0;
@@ -547,7 +628,9 @@ function enterExamPlayer(quiz, attempt) {
 
 async function openFreeAccessPortal() {
   clearExamTimer();
+  const seq = ++_navSeq;
   await refreshPublicCatalog();
+  if (seq !== _navSeq) return;
   const cat = state.publicCatalog || { free_quizzes: [], protected_folders: [] };
   const hasAny = (cat.free_quizzes || []).length > 0 || (cat.protected_folders || []).length > 0;
   state.view = hasAny ? "free-access" : "guest-locked";
@@ -557,17 +640,21 @@ async function openFreeAccessPortal() {
 
 async function openMistakesView(scope = {}) {
   clearExamTimer();
+  const seq = ++_navSeq;
   state.sidebarOpen = false;
   state.mistakesScope = scope || {};
   state.mistakesFilter = "still_wrong";
   state.mistakesQuizFilter = "";
   state.mistakesLoading = true;
   state.view = "mistakes";
-  setHash("#/mistakes");
+  setHash(buildMistakesHash(state.mistakesScope));
   render();
   try {
-    state.mistakesData = await api.getMistakes(state.mistakesScope);
+    const data = await api.getMistakes(state.mistakesScope);
+    if (seq !== _navSeq) return;
+    state.mistakesData = data;
   } catch (err) {
+    if (seq !== _navSeq) return;
     showToast(err.message, "error");
     state.mistakesData = {
       scope_label: "Tổng hợp câu sai",
@@ -579,8 +666,10 @@ async function openMistakesView(scope = {}) {
       items: [],
     };
   } finally {
-    state.mistakesLoading = false;
-    if (state.view === "mistakes") render();
+    if (seq === _navSeq) {
+      state.mistakesLoading = false;
+      if (state.view === "mistakes") render();
+    }
   }
 }
 
@@ -649,13 +738,15 @@ function startMistakeDrill(items, mode = "practice") {
   enterExamPlayer(drillQuiz, drillAttempt);
 }
 
-async function openAttemptResult(attemptId) {
+async function openAttemptResult(attemptId, { replace = false } = {}) {
   clearExamTimer();
+  const seq = ++_navSeq;
   const data = await api.getAttemptResult(attemptId);
+  if (seq !== _navSeq) return;
   state.resultData = data;
   state.reviewFilter = "all";
   state.view = "result";
-  setHash(`#/result/${attemptId}`);
+  setHash(`#/result/${attemptId}`, { replace });
   render();
 }
 
@@ -692,7 +783,7 @@ async function boot() {
     if (info.authenticated && info.user) {
       state.user = info.user;
       await refreshWorkspaceData();
-      await restoreFromRoute();
+      await restoreFromRoute({ replace: true });
     } else {
       const cat = state.publicCatalog || { free_quizzes: [], protected_folders: [] };
       const hasPublic = (cat.free_quizzes || []).length > 0 || (cat.protected_folders || []).length > 0;
@@ -1364,7 +1455,7 @@ function renderOnboarding() {
         state.user = res.user;
         await refreshWorkspaceData();
         showToast(`Chào mừng ${res.user.display_name} quay trở lại!`, "success");
-        await restoreFromRoute();
+        await restoreFromRoute({ replace: true });
       } catch (err) {
         showToast(err.message, "error");
         btn.disabled = false;
@@ -1394,7 +1485,7 @@ function renderOnboarding() {
           : `Xin chào ${res.user.display_name}! Mã cá nhân của bạn là ${res.user.recovery_code}`,
         "success"
       );
-      await restoreFromRoute();
+      await restoreFromRoute({ replace: true });
     } catch (err) {
       showToast(err.message, "error");
       btn.disabled = false;
@@ -1414,7 +1505,7 @@ function renderOnboarding() {
       state.user = res.user;
       await refreshWorkspaceData();
       showToast(`Đã khôi phục hồ sơ ${res.user.display_name}!`, "success");
-      await restoreFromRoute();
+      await restoreFromRoute({ replace: true });
     } catch (err) {
       showToast(err.message, "error");
       btn.disabled = false;
@@ -4113,6 +4204,7 @@ async function handleSubmitExam(isTimeout = false) {
       };
       state.reviewFilter = "all";
       state.view = "result";
+      setHash(`#/result/${att.id}`, { replace: true });
       render();
       showToast(
         `Đã khắc phục thành công ${res.mastered_now}/${res.score_total} câu sai (${res.score_percent}%)!`,
@@ -4129,7 +4221,7 @@ async function handleSubmitExam(isTimeout = false) {
     state.resultData = result;
     state.reviewFilter = "all";
     state.view = "result";
-    setHash(`#/result/${result.attempt.id}`);
+    setHash(`#/result/${result.attempt.id}`, { replace: true });
     render();
     showToast(
       isTimeout ? "Hết giờ! Hệ thống đã tự động nộp bài của bạn." : "Đã nộp bài và chấm điểm thành công!",
@@ -4243,6 +4335,7 @@ function bindWorkspaceEvents() {
   appEl.querySelectorAll('[data-action="go-home"]').forEach((b) =>
     b.addEventListener("click", () => {
       clearExamTimer();
+      ++_navSeq;
       state.sidebarOpen = false;
       state.view = "dashboard";
       setHash(state.selectedFolderId ? `#/folder/${state.selectedFolderId}` : "#/dashboard");
@@ -4261,6 +4354,7 @@ function bindWorkspaceEvents() {
   appEl.querySelectorAll('[data-action="go-create"]').forEach((b) =>
     b.addEventListener("click", () => {
       clearExamTimer();
+      ++_navSeq;
       state.sidebarOpen = false;
       state.appendToExistingFolderId = "";
       if (state.selectedFolderId) state.uploadFolderId = state.selectedFolderId;
@@ -4284,6 +4378,7 @@ function bindWorkspaceEvents() {
   appEl.querySelectorAll('[data-action="select-folder"]').forEach((b) =>
     b.addEventListener("click", () => {
       clearExamTimer();
+      ++_navSeq;
       state.selectedFolderId = b.dataset.id || "";
       state.sidebarOpen = false;
       state.view = "dashboard";
@@ -4354,7 +4449,7 @@ function bindWorkspaceEvents() {
     state.folders = [];
     state.quizzes = [];
     state.identify = await api.identify();
-    setHash("");
+    setHash("", { replace: true });
     render();
   });
 
@@ -5134,6 +5229,26 @@ document.addEventListener("keydown", (e) => {
       syncExamProgress();
     }
   }
+});
+
+// ============================================================================
+// Browser Back / Forward Navigation (History API popstate)
+// ============================================================================
+
+window.addEventListener("popstate", () => {
+  closeModal();
+  state.sidebarOpen = false;
+
+  if (state.view === "exam" && state.examAttempt && state.examAttempt.status === "in_progress") {
+    flushExamProgress().catch(() => {});
+  }
+
+  if (!state.user) {
+    render();
+    return;
+  }
+
+  restoreFromRoute({ fromHistory: true });
 });
 
 boot();
