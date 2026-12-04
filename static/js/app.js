@@ -845,25 +845,25 @@ function render() {
               <span class="sidebar-brand-mark">${icon("sparkles", 18)}</span>
               <span>QuizCloud AI</span>
             </button>
-            <span class="badge badge-info">${icon("bookOpen", 13)} Chế độ Làm bài</span>
+            <span class="badge badge-info hide-xs">${icon("bookOpen", 13)} Chế độ Làm bài</span>
             ${
               hasPublicCatalog && state.view !== "free-access"
-                ? `<button type="button" class="btn btn-ghost btn-sm" data-action="go-free-access">${icon("sparkles", 14)} Thư viện Miễn phí</button>`
+                ? `<button type="button" class="btn btn-ghost btn-sm" data-action="go-free-access">${icon("sparkles", 14)} <span class="hide-xs">Thư viện </span>Miễn phí</button>`
                 : ""
             }
             ${
               state.view !== "mistakes"
-                ? `<button type="button" class="btn btn-ghost btn-sm" data-action="open-mistakes" data-scope-share="${escapeHtml(state.sharedFolderCode || "")}">${icon("xCircle", 14)} Tổng hợp câu sai</button>`
+                ? `<button type="button" class="btn btn-ghost btn-sm" data-action="open-mistakes" data-scope-share="${escapeHtml(state.sharedFolderCode || "")}">${icon("xCircle", 14)} Câu sai</button>`
                 : ""
             }
           </div>
           <div class="topbar-right">
-            <span class="badge badge-neutral">${icon("user", 13)} ${escapeHtml(state.user.display_name)}</span>
+            <span class="badge badge-neutral hide-xs">${icon("user", 13)} ${escapeHtml(state.user.display_name)}</span>
             <button class="btn btn-ghost btn-icon" data-action="toggle-theme" title="Chuyển chế độ Sáng / Tối" aria-label="Chuyển chế độ Sáng Tối">
               ${icon(state.theme === "dark" ? "sun" : "moon", 18)}
             </button>
             <button class="btn btn-ghost btn-sm" data-action="switch-profile" title="Đổi tên hoặc đăng xuất">
-              ${icon("logout", 15)} Đổi tài khoản
+              ${icon("logout", 15)} <span class="hide-xs">Đổi tài khoản</span>
             </button>
           </div>
         </header>
@@ -1629,8 +1629,8 @@ function renderTopbar() {
   const info = state.identify || {};
   const cloudBadge =
     info.storage_mode === "supabase"
-      ? `<span class="badge badge-success">${icon("cloud", 13)} Đám mây Supabase</span>`
-      : `<span class="badge badge-neutral" title="Cấu hình SUPABASE_URL trong .env để đồng bộ nhiều máy chủ">${icon("cloud", 13)} Tự động lưu (SQLite)</span>`;
+      ? `<span class="badge badge-success hide-xs">${icon("cloud", 13)} Đám mây Supabase</span>`
+      : `<span class="badge badge-neutral hide-xs" title="Cấu hình SUPABASE_URL trong .env để đồng bộ nhiều máy chủ">${icon("cloud", 13)} Tự động lưu (SQLite)</span>`;
 
   const aiBadge = info.ai_configured
     ? `<button class="badge badge-primary" style="cursor:pointer;" data-action="open-ai-key-modal" title="Bấm để cập nhật Gemini API Key">${icon("sparkles", 13)} Gemini AI sẵn sàng</button>`
@@ -2257,7 +2257,7 @@ function renderBlueprintEditor() {
       </div>
 
       <!-- Right: Exam Config & Generate CTA -->
-      <aside class="card card-padded col" style="gap:16px;position:sticky;top:82px;">
+      <aside class="card card-padded col sticky-aside" style="gap:16px;">
         <h2 style="margin:0;font-size:1.08rem;">Thiết lập bài thi</h2>
 
         <div class="field">
@@ -2794,7 +2794,7 @@ function renderExamQuestionCardInner() {
     }
 
     <div class="col" style="gap:10px;padding-top:12px;border-top:1px solid var(--border);">
-      <div class="row-between">
+      <div class="row-between exam-nav-actions">
         <button class="btn btn-secondary" data-action="prev-question" ${state.examIndex <= 0 ? "disabled" : ""}>
           ${icon("arrowLeft", 16)} Câu trước
         </button>
@@ -2804,7 +2804,7 @@ function renderExamQuestionCardInner() {
             : `<button class="btn btn-success" data-action="confirm-submit-exam">${icon("checkCircle", 16)} ${isPractice ? "Hoàn tất & Xem tổng kết" : "Hoàn tất & Nộp bài"}</button>`
         }
       </div>
-      <span class="text-xs muted" style="text-align:center;">Phím tắt: A–D hoặc 1–4 để chọn · ← / → để chuyển câu · F để đánh dấu</span>
+      <span class="text-xs muted hide-xs" style="text-align:center;">Phím tắt: A–D hoặc 1–4 để chọn · ← / → để chuyển câu · F để đánh dấu</span>
     </div>
   `;
 }
@@ -2840,18 +2840,18 @@ function renderExamPlayer() {
 
   return `
     <div class="exam-header-bar">
-      <div class="row" style="min-width:0;">
+      <div class="row exam-header-left" style="min-width:0;">
         <button class="btn btn-ghost btn-sm" data-action="exit-exam" title="Thoát (tiến độ vẫn được tự động lưu)">
-          ${icon("arrowLeft", 16)} Lưu &amp; Thoát
+          ${icon("arrowLeft", 16)} <span class="hide-xs">Lưu &amp; </span>Thoát
         </button>
-        <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:340px;">${escapeHtml(quiz.title)}</strong>
+        <strong class="exam-title-text">${escapeHtml(quiz.title)}</strong>
       </div>
-      <div class="row" style="flex-wrap:wrap;">
-        <span class="badge badge-neutral" id="exam-sync-badge">${icon("cloud", 13)} ${syncLabel}</span>
+      <div class="row exam-header-right" style="flex-wrap:wrap;">
+        <span class="badge badge-neutral hide-xs" id="exam-sync-badge">${icon("cloud", 13)} ${syncLabel}</span>
         ${
           isPractice
             ? `
-            <span class="badge badge-primary">${icon("sparkles", 13)} Ôn luyện nhanh</span>
+            <span class="badge badge-primary hide-xs">${icon("sparkles", 13)} Ôn luyện nhanh</span>
             <span class="badge badge-success mono" id="exam-live-correct">Đúng: ${liveCorrect}</span>
             <span class="badge badge-danger mono" id="exam-live-wrong">Sai: ${liveWrong}</span>
           `
@@ -2875,7 +2875,7 @@ function renderExamPlayer() {
       </section>
 
       <!-- Question Navigator -->
-      <aside class="card card-padded col" style="gap:14px;position:sticky;top:82px;">
+      <aside class="card card-padded col sticky-aside exam-nav-card" style="gap:14px;">
         <div class="row-between">
           <strong class="text-sm">Danh sách câu hỏi</strong>
           <span class="badge badge-primary mono" id="exam-answered-count">${answeredCount}/${order.length}</span>
