@@ -1587,6 +1587,94 @@ def test_blueprint_ai_chat_refinement_both_demo_and_ai_modes(client, monkeypatch
     assert "phủ định" in ai_out["updated_custom_instructions"]
 
 
+def test_per_topic_split_7_chapters_via_chat_and_generate_batch(client, monkeypatch):
+    """Saying 'chia thành 7 đề tương ứng 7 chương' switches to batch_mode='per_topic' and creates 7 dedicated quizzes (1 chapter per quiz, 0% cross-chapter mixing)."""
+    from app.config import Settings
+    from app import main as app_main
+
+    demo_settings = Settings(gemini_api_key="", google_api_key="", allow_demo_mode=True)
+    monkeypatch.setattr(app_main, "get_settings", lambda: demo_settings)
+
+    owner = client.post("/api/auth/register", json={"display_name": "7 Chapter Owner"}).json()
+    h_owner = {"X-Device-Token": owner["device_token"]}
+
+    # Build a clean 7-chapter Vietnamese MCQ bank (6 questions per chapter = 42 questions total)
+    lines = ["NGÂN HÀNG CÂU HỎI 7 CHƯƠNG CHỦ NGHĨA XÃ HỘI KHOA HỌC\n"]
+    for ch in range(1, 8):
+        lines.append(f"\nCHƯƠNG {ch}: CHỦ ĐỀ KIẾN THỨC SỐ {ch}")
+        for qn in range(1, 7):
+            lines.append(f"Câu {qn}: Nội dung câu hỏi chương {ch} câu số {qn} là gì?")
+            lines.append(f"A. Phương án đúng chương {ch} câu {qn}")
+            lines.append(f"B. Phương án nhiễu B của chương {ch} câu {qn}")
+            lines.append(f"C. Phương án nhiễu C của chương {ch} câu {qn}")
+            lines.append(f"D. Phương án nhiễu D của chương {ch} câu {qn}")
+            lines.append("Đáp án: A")
+
+    raw_bytes = "\n".join(lines).encode("utf-8")
+    bp_res = client.post(
+        "/api/blueprints/analyze",
+        files=[("files", ("cnxhkh_7_chuong.txt", raw_bytes, "text/plain"))],
+        headers=h_owner,
+    )
+    assert bp_res.status_code == 200, bp_res.text
+    bp = bp_res.json()
+    assert bp["source_mode"] == "mcq_bank"
+    assert len(bp["topics"]) == 7
+
+    # 1. Ask AI Chat: "chia thành 7 đề tương ứng 7 chương"
+    chat_res = client.post(
+        f"/api/blueprints/{bp['id']}/chat",
+        json={
+            "message": "chia thành 7 đề tương ứng 7 chương",
+            "title": bp["document_title"],
+            "duration_minutes": 20,
+            "num_sets": 1,
+            "batch_mode": "mixed",
+            "topics": bp["topics"],
+            "difficulty_mix": {"easy": 30, "medium": 50, "hard": 20},
+            "custom_instructions": "",
+        },
+        headers=h_owner,
+    )
+    assert chat_res.status_code == 200, chat_res.text
+    chat_data = chat_res.json()
+    assert chat_data["updated_batch_mode"] == "per_topic"
+    assert chat_data["updated_num_sets"] == 7
+    assert chat_data["updated_topics"] is not None
+    assert all(t["enabled"] and t["question_count"] == 6 for t in chat_data["updated_topics"])
+
+    # 2. Generate using the exact settings returned by AI Chat!
+    folder = client.post("/api/folders", json={"name": "CNXHKH 7 Chương"}, headers=h_owner).json()
+    gen_res = client.post(
+        "/api/quizzes/generate-batch",
+        json={
+            "blueprint_id": bp["id"],
+            "folder_id": folder["id"],
+            "title": "CNXHKH",
+            "duration_minutes": 20,
+            "num_sets": chat_data["updated_num_sets"],
+            "batch_mode": chat_data["updated_batch_mode"],
+            "topics": chat_data["updated_topics"],
+            "difficulty_mix": {"easy": 30, "medium": 50, "hard": 20},
+            "custom_instructions": chat_data["updated_custom_instructions"],
+        },
+        headers=h_owner,
+    )
+    assert gen_res.status_code == 200, gen_res.text
+    batch = gen_res.json()
+    assert batch["total_sets"] == 7
+    assert batch["unique_questions_used"] == 42
+
+    # Verify EACH quiz corresponds 1-to-1 with its own chapter (0% cross-chapter mixing!)
+    for idx, qz in enumerate(batch["quizzes"], start=1):
+        assert f"CHƯƠNG {idx}" in qz["title"].upper()
+        assert len(qz["questions"]) == 6
+        topic_ids = {q["topic_id"] for q in qz["questions"]}
+        assert len(topic_ids) == 1
+        assert all(f"chương {idx} câu" in q["question"].lower() for q in qz["questions"])
+
+
+
 
 
 

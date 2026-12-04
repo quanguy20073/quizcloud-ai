@@ -21,9 +21,11 @@ from app.ai_service import (
     explain_quiz_batch_with_ai,
     explain_single_question_with_ai,
     generate_batch_quizzes_with_ai,
+    generate_per_topic_quizzes_with_ai,
     generate_quiz_with_ai,
     is_generic_explanation,
     sample_batch_quizzes_from_mcq_bank,
+    sample_per_topic_quizzes_from_mcq_bank,
     sample_quiz_from_mcq_bank,
 )
 from app.config import BASE_DIR, Settings, get_settings, persist_gemini_api_key
@@ -1016,6 +1018,7 @@ def chat_refine_blueprint(
             current_title=body.title or bp.get("document_title", ""),
             current_duration=body.duration_minutes,
             current_num_sets=body.num_sets,
+            current_batch_mode=body.batch_mode,
             current_topics=[t.model_dump() for t in body.topics] if body.topics else list(bp.get("topics") or []),
             current_difficulty_mix=body.difficulty_mix.model_dump(),
             current_instructions=body.custom_instructions,
@@ -1056,14 +1059,20 @@ def generate_batch_quizzes(
         existing_in_folder = storage.list_quizzes_in_folder(folder["id"])
 
     topic_dicts = [t.model_dump() for t in body.topics]
-    active_count = sum(int(t["question_count"]) for t in topic_dicts if t.get("enabled", True))
+    active_topics = [t for t in topic_dicts if t.get("enabled", True) and int(t.get("question_count", 0)) > 0]
+    active_count = sum(int(t["question_count"]) for t in active_topics)
     question_bank = bp.get("question_bank") or []
-    num_sets = int(body.num_sets or 1)
+    is_per_topic = body.batch_mode == "per_topic"
+    num_sets = len(active_topics) if is_per_topic else int(body.num_sets or 1)
     max_q = min(500, len(question_bank)) if question_bank else 100
 
-    if active_count <= 0:
+    if active_count <= 0 or not active_topics:
         raise HTTPException(status_code=400, detail="Tổng số câu hỏi mỗi đề phải lớn hơn 0.")
-    if active_count > max_q:
+    if is_per_topic:
+        max_single_topic = max(int(t["question_count"]) for t in active_topics)
+        if max_single_topic > max_q:
+            raise HTTPException(status_code=400, detail=f"Tối đa {max_q} câu hỏi cho mỗi đề chương.")
+    elif active_count > max_q:
         raise HTTPException(status_code=400, detail=f"Tối đa {max_q} câu hỏi cho mỗi bộ đề.")
 
     existing_questions = [
@@ -1075,9 +1084,37 @@ def generate_batch_quizzes(
 
     note = ""
     question_sets: List[List[Dict[str, Any]]] = []
+    per_topic_entries: List[Dict[str, Any]] = []
 
     try:
-        if question_bank:
+        if is_per_topic:
+            if question_bank:
+                per_topic_entries, note = sample_per_topic_quizzes_from_mcq_bank(
+                    question_bank=question_bank,
+                    topics=topic_dicts,
+                    exclude_questions=existing_questions,
+                )
+            elif settings.is_ai_configured and not body.use_demo:
+                per_topic_entries, note = generate_per_topic_quizzes_with_ai(
+                    extracted_content=bp["extracted_content"],
+                    title=body.title,
+                    topics=topic_dicts,
+                    difficulty_mix=body.difficulty_mix.model_dump(),
+                    custom_instructions=body.custom_instructions,
+                    settings=settings,
+                    avoid_questions=existing_questions,
+                )
+            elif settings.allow_demo_mode:
+                for t in active_topics:
+                    qs = demo_generate_quiz(
+                        extracted_content=bp["extracted_content"],
+                        topics=[t],
+                        set_offset=0,
+                    )
+                    per_topic_entries.append({"topic": t, "questions": qs})
+            else:
+                raise HTTPException(status_code=503, detail="Chưa cấu hình GEMINI_API_KEY.")
+        elif question_bank:
             # Always prioritize questions not yet used in existing folder quizzes + collapse bank duplicates
             question_sets, note = sample_batch_quizzes_from_mcq_bank(
                 question_bank=question_bank,
@@ -1124,45 +1161,80 @@ def generate_batch_quizzes(
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Lỗi khi tạo bộ đề: {exc}")
 
-    # Auto-continue sequential numbering ("Đề số 16, 17...") when appending into an existing folder!
-    start_num = 1
-    if existing_in_folder and num_sets > 1:
-        import re as _re
-
-        max_seen = 0
-        for ex_q in existing_in_folder:
-            m_num = _re.search(r"Đề\s+số\s+(\d+)\b", str(ex_q.get("title") or ""), flags=_re.IGNORECASE)
-            if m_num:
-                max_seen = max(max_seen, int(m_num.group(1)))
-        start_num = (max_seen + 1) if max_seen > 0 else (len(existing_in_folder) + 1)
-
     items_to_save: List[Dict[str, Any]] = []
     unique_total = 0
-    for offset, qs in enumerate(question_sets):
-        idx_s = start_num + offset
-        unique_total += len(qs)
-        q_title = f"{body.title} — Đề số {idx_s:02d}" if num_sets > 1 else body.title
-        items_to_save.append(
-            {
-                "user_id": user["id"],
-                "folder_id": folder["id"],
-                "title": q_title,
-                "description": bp.get("summary", ""),
-                "source_files": bp.get("source_files", []),
-                "duration_minutes": body.duration_minutes,
-                "blueprint": {
-                    "blueprint_id": bp["id"],
-                    "set_index": idx_s,
-                    "total_sets": num_sets,
-                    "topics": topic_dicts,
-                    "difficulty_mix": body.difficulty_mix.model_dump(),
-                    "custom_instructions": body.custom_instructions,
-                },
-                "questions": qs,
-                "is_shared": False,
-                "share_code": None,
-            }
-        )
+
+    if is_per_topic:
+        for idx_s, entry in enumerate(per_topic_entries, start=1):
+            t_obj = entry["topic"]
+            qs = entry["questions"]
+            unique_total += len(qs)
+            t_title = str(t_obj.get("title") or f"Chương {idx_s}").strip()
+            if body.title and body.title.lower() not in t_title.lower():
+                q_title = f"{body.title} — {t_title}"[:160]
+            else:
+                q_title = t_title[:160]
+            items_to_save.append(
+                {
+                    "user_id": user["id"],
+                    "folder_id": folder["id"],
+                    "title": q_title,
+                    "description": t_obj.get("description") or bp.get("summary", ""),
+                    "source_files": bp.get("source_files", []),
+                    "duration_minutes": body.duration_minutes,
+                    "blueprint": {
+                        "blueprint_id": bp["id"],
+                        "batch_mode": "per_topic",
+                        "set_index": idx_s,
+                        "total_sets": len(per_topic_entries),
+                        "topics": [t_obj],
+                        "difficulty_mix": body.difficulty_mix.model_dump(),
+                        "custom_instructions": body.custom_instructions,
+                    },
+                    "questions": qs,
+                    "is_shared": False,
+                    "share_code": None,
+                }
+            )
+    else:
+        # Auto-continue sequential numbering ("Đề số 16, 17...") when appending into an existing folder!
+        start_num = 1
+        if existing_in_folder and num_sets > 1:
+            import re as _re
+
+            max_seen = 0
+            for ex_q in existing_in_folder:
+                m_num = _re.search(r"Đề\s+số\s+(\d+)\b", str(ex_q.get("title") or ""), flags=_re.IGNORECASE)
+                if m_num:
+                    max_seen = max(max_seen, int(m_num.group(1)))
+            start_num = (max_seen + 1) if max_seen > 0 else (len(existing_in_folder) + 1)
+
+        for offset, qs in enumerate(question_sets):
+            idx_s = start_num + offset
+            unique_total += len(qs)
+            q_title = f"{body.title} — Đề số {idx_s:02d}" if num_sets > 1 else body.title
+            items_to_save.append(
+                {
+                    "user_id": user["id"],
+                    "folder_id": folder["id"],
+                    "title": q_title,
+                    "description": bp.get("summary", ""),
+                    "source_files": bp.get("source_files", []),
+                    "duration_minutes": body.duration_minutes,
+                    "blueprint": {
+                        "blueprint_id": bp["id"],
+                        "batch_mode": "mixed",
+                        "set_index": idx_s,
+                        "total_sets": num_sets,
+                        "topics": topic_dicts,
+                        "difficulty_mix": body.difficulty_mix.model_dump(),
+                        "custom_instructions": body.custom_instructions,
+                    },
+                    "questions": qs,
+                    "is_shared": False,
+                    "share_code": None,
+                }
+            )
 
     saved_rows = storage.create_quizzes_bulk(items_to_save)
     created_quizzes = [

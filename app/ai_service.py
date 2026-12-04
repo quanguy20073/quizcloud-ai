@@ -680,6 +680,94 @@ def sample_quiz_from_mcq_bank(
     return sets[0]
 
 
+def sample_per_topic_quizzes_from_mcq_bank(
+    question_bank: List[Dict[str, Any]],
+    topics: List[Dict[str, Any]],
+    exclude_questions: Optional[List[Dict[str, Any]]] = None,
+) -> tuple[List[Dict[str, Any]], str]:
+    """
+    Create 1 dedicated quiz per enabled topic/chapter strictly from THAT chapter's own questions
+    (0% cross-chapter mixing, 0% duplicates, prioritizing unseen questions over existing folder quizzes).
+    Returns list of {"topic": topic_dict, "questions": [...]} and an optional note.
+    """
+    active_topics = [t for t in topics if t.get("enabled", True) and int(t.get("question_count", 0)) > 0]
+    if not active_topics:
+        raise ValueError("Cần bật ít nhất 1 chương/chủ đề có số lượng câu hỏi lớn hơn 0.")
+
+    clean_bank = _deduplicate_bank_questions(question_bank)
+    excluded_keys = {
+        normalize_question_key(str(item.get("question") or ""))
+        for item in (exclude_questions or [])
+        if item.get("question")
+    }
+    excluded_keys.discard("")
+
+    by_topic: Dict[str, List[Dict[str, Any]]] = {}
+    for q in clean_bank:
+        by_topic.setdefault(str(q.get("topic_id") or ""), []).append(q)
+
+    def _order_chapter_pool(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        fresh_ver = [q for q in items if normalize_question_key(q.get("question", "")) not in excluded_keys and q.get("has_verified_answer")]
+        fresh_unv = [q for q in items if normalize_question_key(q.get("question", "")) not in excluded_keys and not q.get("has_verified_answer")]
+        used_ver = [q for q in items if normalize_question_key(q.get("question", "")) in excluded_keys and q.get("has_verified_answer")]
+        used_unv = [q for q in items if normalize_question_key(q.get("question", "")) in excluded_keys and not q.get("has_verified_answer")]
+        random.shuffle(fresh_ver)
+        random.shuffle(fresh_unv)
+        random.shuffle(used_ver)
+        random.shuffle(used_unv)
+        return fresh_ver + fresh_unv + used_ver + used_unv
+
+    results: List[Dict[str, Any]] = []
+    shortfall_notes: List[str] = []
+    reused_count = 0
+    used_stems: set[str] = set()
+
+    for t in active_topics:
+        tid = str(t["id"])
+        display_topic = clean_vietnamese_text(str(t.get("title") or tid))
+        need = int(t["question_count"])
+        pool = _order_chapter_pool(by_topic.get(tid, []))
+        picked: List[Dict[str, Any]] = []
+        for item in pool:
+            if len(picked) >= need:
+                break
+            stem_key = normalize_question_key(str(item.get("question") or ""))
+            if not stem_key or stem_key in used_stems:
+                continue
+            used_stems.add(stem_key)
+            if stem_key in excluded_keys:
+                reused_count += 1
+            picked.append(
+                {
+                    "id": f"q_{len(picked) + 1}",
+                    "topic_id": tid,
+                    "topic_title": display_topic,
+                    "difficulty": item.get("difficulty", "medium"),
+                    "question": clean_vietnamese_text(item["question"]),
+                    "options": [clean_vietnamese_text(o) for o in item["options"][:4]],
+                    "correct_index": int(item.get("correct_index", 0)),
+                    "explanation": clean_vietnamese_text(item.get("explanation", "")),
+                    "source_excerpt": clean_vietnamese_text(item.get("source_excerpt", display_topic)),
+                }
+            )
+        if not picked:
+            shortfall_notes.append(f"{display_topic} (không có câu sẵn)")
+            continue
+        if len(picked) < need:
+            shortfall_notes.append(f"{display_topic} (lấy tối đa {len(picked)}/{need} câu có sẵn)")
+        results.append({"topic": t, "questions": picked})
+
+    if not results:
+        raise ValueError("Không tìm thấy câu hỏi phù hợp trong các chương đã chọn.")
+
+    notes: List[str] = []
+    if shortfall_notes:
+        notes.append("Một số chương có ít câu sẵn hơn mức đặt: " + ", ".join(shortfall_notes[:4]) + ".")
+    if reused_count > 0:
+        notes.append(f"Có {reused_count} câu phải lấy lại từ đề cũ trong cùng thư mục vì chương đã hết câu chưa dùng.")
+    return results, " ".join(notes)
+
+
 def _generate_chunk_with_ai(
     client: genai.Client,
     model_name: str,
@@ -1009,6 +1097,92 @@ def generate_batch_quizzes_with_ai(
             f"do dung lượng tài liệu nguồn có hạn nên có {shortfall_sets} đề ít câu hơn mức yêu cầu để giữ nguyên tắc 0% trùng lặp."
         )
     return sets, note
+
+
+def _slice_context_for_topic(extracted_content: str, topic: Dict[str, Any], max_chars: int = 24000) -> str:
+    """Extract the most relevant section of a long textbook for a specific chapter/topic."""
+    if len(extracted_content) <= max_chars:
+        return extracted_content
+    title = clean_vietnamese_text(str(topic.get("title") or "")).strip()
+    low_text = extracted_content.lower()
+    anchors: List[str] = []
+    if title:
+        anchors.append(title.lower())
+        # Also try chapter prefix like "chương 3" or "phần 2"
+        m_ch = re.match(r"^(chương|phần|bài)\s*\d+", title.lower())
+        if m_ch:
+            anchors.append(m_ch.group(0))
+    for kw in (topic.get("key_concepts") or [])[:4]:
+        k = clean_vietnamese_text(str(kw)).strip().lower()
+        if len(k) >= 4:
+            anchors.append(k)
+
+    for anchor in anchors:
+        pos = low_text.find(anchor)
+        if pos >= 0:
+            start = max(0, pos - 1800)
+            end = min(len(extracted_content), start + max_chars)
+            return extracted_content[start:end]
+    return _smart_sample_for_outline(extracted_content, max_chars=max_chars)
+
+
+def generate_per_topic_quizzes_with_ai(
+    extracted_content: str,
+    title: str,
+    topics: List[Dict[str, Any]],
+    difficulty_mix: Dict[str, int],
+    custom_instructions: str = "",
+    settings: Optional[Settings] = None,
+    avoid_questions: Optional[List[Dict[str, Any]]] = None,
+) -> tuple[List[Dict[str, Any]], str]:
+    """
+    Create 1 dedicated AI quiz per enabled chapter/topic (e.g. 7 chapters -> 7 separate quizzes).
+    Each quiz focuses 100% on its assigned chapter while sharing a QuestionDeduplicator to guarantee 0% overlap.
+    Returns list of {"topic": topic_dict, "questions": [...]} and an optional note.
+    """
+    active_topics = [t for t in topics if t.get("enabled", True) and int(t.get("question_count", 0)) > 0]
+    if not active_topics:
+        raise ValueError("Cần bật ít nhất 1 chương/chủ đề có số lượng câu hỏi lớn hơn 0.")
+    if len(active_topics) > 15:
+        raise ValueError("Chế độ AI tạo từng đề theo chương hỗ trợ tối đa 15 chương/lần để đảm bảo tốc độ và chất lượng.")
+
+    shared_dedup = QuestionDeduplicator(avoid_questions)
+    results: List[Dict[str, Any]] = []
+    shortfall_topics: List[str] = []
+
+    for idx, t in enumerate(active_topics):
+        t_title = clean_vietnamese_text(str(t.get("title") or f"Chương {idx + 1}")).strip()
+        need = int(t["question_count"])
+        topic_context = _slice_context_for_topic(extracted_content, t, max_chars=26000)
+        extra = (
+            f"{custom_instructions}\n"
+            f"[ĐỀ RIÊNG CHƯƠNG/CHỦ ĐỀ {idx + 1}/{len(active_topics)} — \"{t_title}\"]: "
+            f"TẤT CẢ {need} câu hỏi trong đề này PHẢI tập trung 100% vào kiến thức của chủ đề \"{t_title}\", "
+            "KHÔNG lấy câu hỏi từ các chương/chủ đề khác."
+        ).strip()
+        qs = generate_quiz_with_ai(
+            extracted_content=topic_context,
+            title=f"{title} — {t_title}" if title and title.lower() not in t_title.lower() else t_title,
+            topics=[t],
+            difficulty_mix=difficulty_mix,
+            custom_instructions=extra,
+            settings=settings,
+            deduplicator=shared_dedup,
+            window_shift=idx,
+            max_topup_rounds=2,
+        )
+        if len(qs) < need:
+            shortfall_topics.append(f"{t_title} ({len(qs)}/{need} câu)")
+        results.append({"topic": t, "questions": qs})
+
+    note = ""
+    if shortfall_topics:
+        note = (
+            "Một số chương có nội dung ngắn nên AI tạo ít câu hơn mức yêu cầu để đảm bảo 0% trùng lặp: "
+            + ", ".join(shortfall_topics[:4])
+            + "."
+        )
+    return results, note
 
 
 # ==============================================================================
@@ -1741,6 +1915,15 @@ BLUEPRINT_CHAT_SCHEMA: Dict[str, Any] = {
         "updated_duration_minutes": {"type": "integer", "description": "Số phút mới (1-240, khi apply_duration=true)"},
         "apply_num_sets": {"type": "boolean", "description": "true nếu người dùng yêu cầu đổi số bộ đề muốn tạo"},
         "updated_num_sets": {"type": "integer", "description": "Số bộ đề mới (khi apply_num_sets=true)"},
+        "apply_batch_mode": {
+            "type": "boolean",
+            "description": "true nếu người dùng yêu cầu tách MỖI CHƯƠNG/CHỦ ĐỀ thành 1 ĐỀ RIÊNG ('per_topic') hoặc trộn đều các chương vào từng đề ('mixed')",
+        },
+        "updated_batch_mode": {
+            "type": "string",
+            "enum": ["mixed", "per_topic"],
+            "description": "'per_topic' = mỗi chương đang bật thành 1 đề riêng biệt; 'mixed' = trộn đều các chương vào mỗi đề.",
+        },
         "apply_difficulty_mix": {"type": "boolean", "description": "true nếu người dùng yêu cầu đổi tỷ lệ độ khó"},
         "difficulty_easy": {"type": "integer", "description": "% Nhận biết (0-100)"},
         "difficulty_medium": {"type": "integer", "description": "% Thông hiểu (0-100)"},
@@ -1774,6 +1957,7 @@ BLUEPRINT_CHAT_SCHEMA: Dict[str, Any] = {
         "apply_title",
         "apply_duration",
         "apply_num_sets",
+        "apply_batch_mode",
         "apply_difficulty_mix",
         "apply_topics",
         "updated_custom_instructions",
@@ -1781,18 +1965,28 @@ BLUEPRINT_CHAT_SCHEMA: Dict[str, Any] = {
 }
 
 BLUEPRINT_CHAT_SYSTEM_INSTRUCTION = """Bạn là Trợ lý AI thiết kế đề thi trắc nghiệm tiếng Việt trên QuizCloud AI.
-Nhiệm vụ: Chat trực tiếp với người tạo đề để tiếp nhận thêm yêu cầu và tự động cập nhật bảng thiết lập đề (bố cục chủ đề, số câu, số bộ đề, thời gian, tỷ lệ độ khó và ghi chú hướng dẫn ra đề).
+Nhiệm vụ: Chat trực tiếp với người tạo đề để tiếp nhận thêm yêu cầu và tự động cập nhật bảng thiết lập đề (chế độ chia đề trộn hay tách từng chương, bố cục chủ đề, số câu, số bộ đề, thời gian, tỷ lệ độ khó và ghi chú hướng dẫn ra đề).
 
 Quy tắc BẮT BUỘC:
 1. Trả lời bằng tiếng Việt chuẩn (Unicode NFC), súc tích, thân thiện, thực tế (1–4 câu).
 2. Chỉ đặt `apply_* = true` cho những thông số người dùng THỰC SỰ muốn thay đổi (hoặc đồng ý theo gợi ý). Không tự ý đổi phần người dùng không nhắc tới.
-3. Nếu người dùng yêu cầu về phong cách/nội dung câu hỏi (ví dụ: thêm câu tình huống thực tế, câu bẫy phủ định KHÔNG đúng, tập trung công thức/bài tập tính toán, không ra câu học vẹt, giải thích ngắn gọn, chú trọng phần kiến thức cụ thể...), hãy GỘP mạch lạc vào `updated_custom_instructions` (giữ các yêu cầu cũ còn hợp lệ, thay thế yêu cầu cũ nếu bị mâu thuẫn).
-4. Khi `apply_topics = true`: trả về ĐẦY ĐỦ các chủ đề hiện có với đúng `id` gốc (chỉ thay đổi `enabled`, `question_count` hoặc `title` theo yêu cầu). Nếu người dùng yêu cầu tổng số câu mới (vd: "tăng lên 40 câu"), phân bổ hợp lý sang các chủ đề đang bật sao cho tổng `question_count` của các chủ đề đang bật khớp chính xác yêu cầu.
-5. Nếu `source_mode == "mcq_bank"`:
+3. CHẾ ĐỘ CHIA ĐỀ THEO CHƯƠNG (`per_topic` vs `mixed`):
+   - Khi người dùng yêu cầu chia đề tương ứng từng chương/chủ đề (ví dụ: "chia thành 7 đề tương ứng 7 chương", "tách mỗi chương 1 đề", "mỗi chủ đề thành 1 bài kiểm tra riêng"):
+     * Đặt `apply_batch_mode = true`, `updated_batch_mode = "per_topic"`.
+     * Đặt `apply_num_sets = true`, `updated_num_sets = <số chủ đề đang bật>`.
+     * Đặt `apply_topics = true`: nếu người dùng nêu rõ số câu mỗi đề/chương (vd "mỗi đề 30 câu") thì gán `question_count` từng chương đúng con số đó (không vượt quá `available_count`); nếu người dùng KHÔNG nêu số câu cụ thể:
+       - Ở chế độ `mcq_bank`: gán `question_count = min(500, available_count)` cho từng chương đang bật (lấy trọn bộ câu của từng chương!).
+       - Ở chế độ `ai`: nếu chương đang có ít hơn 10 câu thì nâng lên mức hợp lý (~15–20 câu/chương) để mỗi đề chương đủ đầy đặn.
+   - Khi người dùng muốn quay lại chế độ trộn đều các chương vào mỗi đề (vd: "trộn đều 7 chương vào 5 đề thi thử"):
+     * Đặt `apply_batch_mode = true`, `updated_batch_mode = "mixed"`.
+4. Nếu người dùng yêu cầu về phong cách/nội dung câu hỏi (ví dụ: thêm câu tình huống thực tế, câu bẫy phủ định KHÔNG đúng, tập trung công thức/bài tập tính toán, không ra câu học vẹt, giải thích ngắn gọn, chú trọng phần kiến thức cụ thể...), hãy GỘP mạch lạc vào `updated_custom_instructions` (giữ các yêu cầu cũ còn hợp lệ, thay thế yêu cầu cũ nếu bị mâu thuẫn).
+5. Khi `apply_topics = true`: trả về ĐẦY ĐỦ các chủ đề hiện có với đúng `id` gốc (chỉ thay đổi `enabled`, `question_count` hoặc `title` theo yêu cầu). Ở chế độ `mixed`, nếu người dùng yêu cầu tổng số câu mới (vd: "tăng lên 40 câu"), phân bổ hợp lý sao cho tổng `question_count` các chủ đề đang bật khớp chính xác yêu cầu.
+6. Nếu `source_mode == "mcq_bank"`:
    - KHÔNG được tạo thêm chủ đề mới ngoài ngân hàng có sẵn.
    - `question_count` của mỗi chủ đề KHÔNG được vượt quá `available_count` của chủ đề đó.
-   - Nếu người dùng yêu cầu phong cách biên soạn câu mới (vd: "viết thêm câu tình huống"), hãy lịch sự lưu ý rằng tài liệu hiện đang ở chế độ bốc câu có sẵn từ Ngân hàng câu hỏi, đồng thời vẫn cập nhật các thông số số câu/chương/thời gian/số đề nếu họ có yêu cầu.
-6. Nếu `apply_difficulty_mix = true`: đảm bảo `difficulty_easy + difficulty_medium + difficulty_hard == 100`."""
+   - Nếu người dùng yêu cầu phong cách biên soạn câu mới (vd: "viết thêm câu tình huống"), hãy lịch sự lưu ý rằng tài liệu hiện đang ở chế độ bốc câu có sẵn từ Ngân hàng câu hỏi, đồng thời vẫn cập nhật các thông số số câu/chương/thời gian/chế độ chia đề nếu họ có yêu cầu.
+7. Nếu `apply_difficulty_mix = true`: đảm bảo `difficulty_easy + difficulty_medium + difficulty_hard == 100`.
+8. TRUNG THỰC TUYỆT ĐỐI: Không bao giờ hứa "bấm tạo là được" cho một yêu cầu cấu trúc mà bạn không thể cập nhật trực tiếp qua các trường `apply_*`."""
 
 
 def _sanitize_chat_topics(
@@ -1853,6 +2047,7 @@ def _fallback_chat_refine_blueprint(
     current_title: str,
     current_duration: int,
     current_num_sets: int,
+    current_batch_mode: str,
     current_topics: List[Dict[str, Any]],
     current_difficulty_mix: Dict[str, int],
     current_instructions: str,
@@ -1866,8 +2061,21 @@ def _fallback_chat_refine_blueprint(
 
     updated_duration: Optional[int] = None
     updated_num_sets: Optional[int] = None
+    updated_batch_mode: Optional[str] = None
     updated_diff: Optional[Dict[str, int]] = None
     updated_topics: Optional[List[Dict[str, Any]]] = None
+
+    topics_copy = [dict(t) for t in current_topics]
+    topics_changed = False
+
+    # Detect per-chapter split intent ("tương ứng 7 chương", "mỗi chương 1 đề", "theo từng chương")
+    wants_per_topic = bool(
+        re.search(
+            r"(tương\s*ứng\s*(?:với\s*)?\d*\s*(?:chương|phần|chủ\s*đề)|mỗi\s*(?:chương|phần|chủ\s*đề)\s*(?:là\s*)?(?:1|một)\s*đề|tách\s*(?:riêng\s*)?(?:theo\s*)?(?:từng\s*)?(?:chương|phần|chủ\s*đề)|đề\s*riêng\s*(?:cho\s*)?(?:từng\s*)?(?:chương|phần|chủ\s*đề))",
+            low,
+        )
+    )
+    wants_mixed = bool(re.search(r"(trộn\s*đều|trộn\s*(?:các|tất\s*cả)\s*chương|đề\s*tổng\s*hợp)", low))
 
     # Parse duration ("45 phút" / "30p")
     m_dur = re.search(r"(\d{1,3})\s*(?:phút|phut|p\b)", low)
@@ -1875,19 +2083,6 @@ def _fallback_chat_refine_blueprint(
         d_val = max(1, min(240, int(m_dur.group(1))))
         updated_duration = d_val
         changes.append(f"Thời gian: {d_val} phút")
-
-    # Parse num_sets ("3 bộ đề" / "5 đề")
-    m_sets = re.search(r"(\d{1,2})\s*(?:bộ\s*đề|bo\s*de|đề\b|de\b)", low)
-    if m_sets:
-        max_sets = 30 if is_bank else 10
-        s_val = max(1, min(max_sets, int(m_sets.group(1))))
-        updated_num_sets = s_val
-        changes.append(f"Số bộ đề: {s_val} đề")
-
-    # Parse total questions ("40 câu")
-    m_total = re.search(r"(\d{1,3})\s*câu\b", low)
-    topics_copy = [dict(t) for t in current_topics]
-    topics_changed = False
 
     # Parse disable chapter ("tắt chương 2" / "bỏ phần 3")
     for m_off in re.finditer(r"(?:tắt|bỏ|không\s*lấy|loại)\s*(?:chương|phần|chủ\s*đề)\s*(\d+)", low):
@@ -1898,24 +2093,59 @@ def _fallback_chat_refine_blueprint(
             topics_changed = True
             changes.append(f"Tắt {topics_copy[ch_idx]['title'][:28]}")
 
-    if m_total:
-        max_allowed = min(500, bank_count) if is_bank and bank_count > 0 else 100
-        target_q = max(1, min(max_allowed, int(m_total.group(1))))
-        active = [t for t in topics_copy if t.get("enabled", True)]
-        if not active and topics_copy:
-            topics_copy[0]["enabled"] = True
-            active = [topics_copy[0]]
-        if active:
-            per = max(1, target_q // len(active))
-            rem = target_q
-            for i, t in enumerate(active):
-                cap = int(t["available_count"]) if t.get("available_count") is not None else max_allowed
-                val = min(cap, rem if i == len(active) - 1 else per)
-                t["question_count"] = max(0, val)
-                rem = max(0, rem - t["question_count"])
-            topics_changed = True
-            actual_sum = sum(int(t["question_count"]) for t in topics_copy if t.get("enabled", True))
-            changes.append(f"Tổng câu: {actual_sum} câu")
+    m_total = re.search(r"(\d{1,3})\s*câu\b", low)
+
+    if wants_per_topic:
+        updated_batch_mode = "per_topic"
+        active_now = [t for t in topics_copy if t.get("enabled", True)]
+        if not active_now and topics_copy:
+            for t in topics_copy:
+                t["enabled"] = True
+            active_now = topics_copy
+        updated_num_sets = len(active_now)
+        changes.append(f"Chế độ: Mỗi chương 1 đề ({len(active_now)} đề)")
+        per_ch_req = int(m_total.group(1)) if m_total else None
+        for t in active_now:
+            cap = int(t["available_count"]) if t.get("available_count") is not None else 100
+            if per_ch_req is not None:
+                t["question_count"] = max(1, min(cap, per_ch_req))
+            elif is_bank and t.get("available_count") is not None:
+                t["question_count"] = max(1, min(500, cap))
+            elif int(t.get("question_count") or 0) < 10:
+                t["question_count"] = min(cap, 15)
+        topics_changed = True
+        total_sum = sum(int(t["question_count"]) for t in active_now)
+        changes.append(f"Tổng {total_sum} câu chia riêng {len(active_now)} chương")
+    else:
+        if wants_mixed:
+            updated_batch_mode = "mixed"
+            changes.append("Chế độ: Trộn đều các chương")
+        # Parse num_sets ("3 bộ đề" / "5 đề")
+        m_sets = re.search(r"(\d{1,2})\s*(?:bộ\s*đề|bo\s*de|đề\b|de\b)", low)
+        if m_sets:
+            max_sets = 30 if is_bank else 10
+            s_val = max(1, min(max_sets, int(m_sets.group(1))))
+            updated_num_sets = s_val
+            changes.append(f"Số bộ đề: {s_val} đề")
+
+        if m_total:
+            max_allowed = min(500, bank_count) if is_bank and bank_count > 0 else 100
+            target_q = max(1, min(max_allowed, int(m_total.group(1))))
+            active = [t for t in topics_copy if t.get("enabled", True)]
+            if not active and topics_copy:
+                topics_copy[0]["enabled"] = True
+                active = [topics_copy[0]]
+            if active:
+                per = max(1, target_q // len(active))
+                rem = target_q
+                for i, t in enumerate(active):
+                    cap = int(t["available_count"]) if t.get("available_count") is not None else max_allowed
+                    val = min(cap, rem if i == len(active) - 1 else per)
+                    t["question_count"] = max(0, val)
+                    rem = max(0, rem - t["question_count"])
+                topics_changed = True
+                actual_sum = sum(int(t["question_count"]) for t in topics_copy if t.get("enabled", True))
+                changes.append(f"Tổng câu: {actual_sum} câu")
 
     if topics_changed:
         updated_topics = topics_copy
@@ -1937,10 +2167,10 @@ def _fallback_chat_refine_blueprint(
     merged_instructions = "\n".join(existing_lines)[:2400]
 
     reply = (
-        f"Đã ghi nhận yêu cầu của bạn ({', '.join(changes[:4])}). "
-        "Bạn có thể chat thêm để tinh chỉnh hoặc bấm nút Tạo đề ngay bên phải!"
+        f"Đã cập nhật thiết lập theo yêu cầu của bạn ({', '.join(changes[:4])}). "
+        "Bạn kiểm tra lại danh sách chương và bấm nút Tạo đề bên phải nhé!"
         if changes
-        else "Đã ghi nhận trao đổi của bạn. Bạn muốn chỉnh thêm số câu, chương trọng tâm hay phong cách câu hỏi nào nữa không?"
+        else "Đã ghi nhận trao đổi của bạn. Bạn muốn chỉnh thêm số câu, tách đề theo từng chương hay phong cách câu hỏi nào nữa không?"
     )
     return {
         "reply": reply,
@@ -1948,6 +2178,7 @@ def _fallback_chat_refine_blueprint(
         "updated_title": None,
         "updated_duration_minutes": updated_duration,
         "updated_num_sets": updated_num_sets,
+        "updated_batch_mode": updated_batch_mode,
         "updated_difficulty_mix": updated_diff,
         "updated_topics": updated_topics,
         "updated_custom_instructions": merged_instructions,
@@ -1965,6 +2196,7 @@ def chat_refine_blueprint_with_ai(
     current_topics: List[Dict[str, Any]],
     current_difficulty_mix: Dict[str, int],
     current_instructions: str,
+    current_batch_mode: str = "mixed",
     settings: Optional[Settings] = None,
 ) -> Dict[str, Any]:
     """Chat interactively with Gemini to refine blueprint settings & custom quiz instructions."""
@@ -1979,6 +2211,7 @@ def chat_refine_blueprint_with_ai(
             current_title=current_title,
             current_duration=current_duration,
             current_num_sets=current_num_sets,
+            current_batch_mode=current_batch_mode,
             current_topics=current_topics,
             current_difficulty_mix=current_difficulty_mix,
             current_instructions=current_instructions,
@@ -1986,7 +2219,7 @@ def chat_refine_blueprint_with_ai(
             bank_count=bank_count,
         )
 
-    max_sets_allowed = 30 if is_bank else 10
+    max_sets_allowed = 30 if is_bank else 15
     max_total_allowed = min(500, bank_count) if is_bank and bank_count > 0 else 100
 
     topics_summary = []
@@ -2002,6 +2235,12 @@ def chat_refine_blueprint_with_ai(
         role_label = "Người dùng" if h.get("role") == "user" else "Trợ lý AI"
         history_lines.append(f"{role_label}: {clean_vietnamese_text(str(h.get('content') or ''))[:450]}")
 
+    mode_label = (
+        "per_topic (Mỗi chương đang bật thành 1 đề riêng)"
+        if current_batch_mode == "per_topic"
+        else "mixed (Trộn đều các chương vào từng đề)"
+    )
+
     doc_excerpt = _smart_sample_for_outline(str(bp.get("extracted_content") or ""), max_chars=7500)
     prompt = (
         f"=== THÔNG TIN TÀI LIỆU ===\n"
@@ -2011,6 +2250,7 @@ def chat_refine_blueprint_with_ai(
         f"Tóm tắt: {bp.get('summary', '')}\n\n"
         f"=== THIẾT LẬP ĐỀ HIỆN TẠI ===\n"
         f"- Tên đề: {current_title}\n"
+        f"- Chế độ chia đề hiện tại: {mode_label}\n"
         f"- Thời gian: {current_duration} phút\n"
         f"- Số bộ đề: {current_num_sets}\n"
         f"- Tỷ lệ độ khó: Nhận biết {current_difficulty_mix.get('easy', 30)}% | Thông hiểu {current_difficulty_mix.get('medium', 50)}% | Vận dụng {current_difficulty_mix.get('hard', 20)}%\n"
@@ -2051,6 +2291,10 @@ def chat_refine_blueprint_with_ai(
     if parsed.get("apply_duration") and parsed.get("updated_duration_minutes") is not None:
         updated_duration = max(1, min(240, int(parsed["updated_duration_minutes"])))
 
+    updated_batch_mode: Optional[str] = None
+    if parsed.get("apply_batch_mode") and parsed.get("updated_batch_mode") in {"mixed", "per_topic"}:
+        updated_batch_mode = str(parsed["updated_batch_mode"])
+
     updated_num_sets: Optional[int] = None
     if parsed.get("apply_num_sets") and parsed.get("updated_num_sets") is not None:
         updated_num_sets = max(1, min(max_sets_allowed, int(parsed["updated_num_sets"])))
@@ -2078,6 +2322,14 @@ def chat_refine_blueprint_with_ai(
             max_per_topic_fallback=max_total_allowed,
         )
 
+    # Keep num_sets cleanly synced with active chapters when switching to per_topic
+    effective_mode = updated_batch_mode or current_batch_mode
+    if effective_mode == "per_topic":
+        effective_topics = updated_topics if updated_topics is not None else current_topics
+        active_len = sum(1 for t in effective_topics if t.get("enabled", True) and int(t.get("question_count", 0)) > 0)
+        if active_len > 0:
+            updated_num_sets = active_len
+
     updated_instructions = clean_vietnamese_text(
         str(parsed.get("updated_custom_instructions") if parsed.get("updated_custom_instructions") is not None else current_instructions)
     ).strip()[:2400]
@@ -2088,6 +2340,7 @@ def chat_refine_blueprint_with_ai(
         "updated_title": updated_title,
         "updated_duration_minutes": updated_duration,
         "updated_num_sets": updated_num_sets,
+        "updated_batch_mode": updated_batch_mode,
         "updated_difficulty_mix": updated_diff,
         "updated_topics": updated_topics,
         "updated_custom_instructions": updated_instructions,

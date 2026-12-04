@@ -72,6 +72,7 @@ const state = {
     folderId: "",
     durationMinutes: 15,
     numSets: 1,
+    batchMode: "mixed", // "mixed" | "per_topic"
     createNewFolder: false,
     newFolderName: "",
     topics: [],
@@ -515,6 +516,7 @@ function loadBlueprintIntoEditor(bp) {
     folderId: fallbackFolder,
     durationMinutes: bp.suggested_duration_minutes || 15,
     numSets: 1,
+    batchMode: "mixed",
     createNewFolder: false,
     newFolderName: `${(bp.document_title || "Bộ đề").slice(0, 48)} — Bộ đề`,
     topics: (bp.topics || []).map((t, idx) => ({
@@ -1966,18 +1968,23 @@ function renderCreateStep1() {
 
 function renderBlueprintChatCard(bp, f, isBank) {
   const msgs = Array.isArray(f.chatMessages) ? f.chatMessages : [];
+  const topicLen = (f.topics || []).length;
+  const perChapterSuggestion =
+    topicLen > 1
+      ? `Chia thành ${topicLen} đề riêng tương ứng ${topicLen} chương`
+      : "Tách mỗi chương thành 1 đề riêng";
   const suggestions = isBank
     ? [
-        "Chia thành 5 đề không trùng, mỗi đề 30 câu",
+        perChapterSuggestion,
+        "Chia thành 5 đề trộn đều, mỗi đề 30 câu",
         "Chỉ lấy 2 chương đầu, tắt các chương còn lại",
         "Đặt thời gian 45 phút cho mỗi đề",
-        "Gợi ý cách chia số câu hợp lý từ ngân hàng này",
       ]
     : [
+        perChapterSuggestion,
         "Tăng câu vận dụng & tình huống thực tế lên 40%",
         "Thêm câu hỏi bẫy phủ định (KHÔNG đúng / ngoại trừ)",
-        "Tạo 3 bộ đề, mỗi đề 30 câu trong 30 phút",
-        "Tập trung khái niệm cốt lõi, công thức & giải thích ngắn gọn",
+        "Tạo 3 bộ đề trộn đều, mỗi đề 30 câu trong 30 phút",
       ];
 
   return `
@@ -2095,10 +2102,21 @@ function renderBlueprintEditor() {
   const presets = isBank && bp.question_bank_count >= 100 ? [15, 30, 50, 80, 100] : [10, 20, 30, 50];
   const enabledTopics = f.topics.filter((t) => t.enabled && t.question_count > 0);
   const totalQuestions = enabledTopics.reduce((sum, t) => sum + Number(t.question_count || 0), 0);
-  const numSets = Math.max(1, Math.min(maxSetsAllowed, Number(f.numSets || 1)));
+  const isPerTopic = f.batchMode === "per_topic";
+  const numSets = isPerTopic
+    ? Math.max(1, enabledTopics.length)
+    : Math.max(1, Math.min(maxSetsAllowed, Number(f.numSets || 1)));
   const maxPerSetForBank = isBank ? Math.max(1, Math.min(maxAllowed, Math.floor(bp.question_bank_count / numSets))) : maxAllowed;
-  const grandTotalNeeded = totalQuestions * numSets;
-  const bankInsufficient = isBank && grandTotalNeeded > bp.question_bank_count;
+  const grandTotalNeeded = isPerTopic ? totalQuestions : totalQuestions * numSets;
+  const overPerQuizCap = isPerTopic
+    ? enabledTopics.some((t) => Number(t.question_count || 0) > maxAllowed)
+    : totalQuestions > maxAllowed;
+  const bankInsufficient = isBank
+    ? isPerTopic
+      ? enabledTopics.some((t) => t.available_count != null && Number(t.question_count || 0) > Number(t.available_count))
+      : grandTotalNeeded > bp.question_bank_count
+    : false;
+  const showBatchFolderToggle = isPerTopic || numSets > 1;
 
   const folderOptions = state.folders
     .map(
@@ -2248,6 +2266,33 @@ function renderBlueprintEditor() {
         </div>
 
         <div class="field">
+          <label>Cách chia bộ đề</label>
+          <div class="preset-row" style="gap:6px;">
+            <button
+              type="button"
+              class="preset-chip ${!isPerTopic ? "active" : ""}"
+              data-action="set-batch-mode"
+              data-mode="mixed"
+              style="flex:1;justify-content:center;"
+            >
+              ${icon("shuffle", 14)} Trộn đều các chương
+            </button>
+            <button
+              type="button"
+              class="preset-chip ${isPerTopic ? "active" : ""}"
+              data-action="set-batch-mode"
+              data-mode="per_topic"
+              style="flex:1;justify-content:center;"
+            >
+              ${icon("layers", 14)} Mỗi chương 1 đề riêng
+            </button>
+          </div>
+        </div>
+
+        ${
+          !isPerTopic
+            ? `
+        <div class="field">
           <label for="bp-custom-total">Tổng số câu mỗi đề (tùy chỉnh tự do, tối đa ${maxAllowed} câu)</label>
           <div class="row">
             <input
@@ -2301,7 +2346,39 @@ function renderBlueprintEditor() {
                   }
                 </div>
               </div>
-              <label class="row text-xs" style="cursor:pointer;margin-top:4px;">
+            `
+              : ""
+          }
+        </div>
+            `
+            : `
+        <div class="alert-box ${bankInsufficient ? "alert-warning" : "alert-success"}" style="padding:11px 13px;">
+          ${icon("layers", 16)}
+          <div class="col text-xs" style="gap:6px;flex:1;">
+            <div>
+              <strong>Tách riêng ${enabledTopics.length} đề tương ứng ${enabledTopics.length} chương đang bật</strong> (tổng ${grandTotalNeeded} câu, mỗi đề chỉ chứa câu của đúng chương đó).
+            </div>
+            <div class="muted" style="line-height:1.5;">
+              ${enabledTopics
+                .slice(0, 8)
+                .map((t) => `${escapeHtml(t.title.slice(0, 34))}${t.title.length > 34 ? "…" : ""}: <strong>${t.question_count} câu</strong>`)
+                .join(" · ")}${enabledTopics.length > 8 ? ` · +${enabledTopics.length - 8} chương khác` : ""}
+            </div>
+            ${
+              isBank
+                ? `<div><button type="button" class="btn btn-soft btn-sm" data-action="fill-all-per-topic">Lấy toàn bộ câu sẵn có của từng chương</button></div>`
+                : ""
+            }
+          </div>
+        </div>
+            `
+        }
+
+        ${
+          showBatchFolderToggle
+            ? `
+            <div class="col" style="gap:6px;">
+              <label class="row text-xs" style="cursor:pointer;">
                 <input type="checkbox" id="bp-create-new-folder" ${f.createNewFolder ? "checked" : ""} style="width:16px;height:16px;accent-color:var(--primary);" />
                 Tự tạo thư mục mới để gom trọn bộ ${numSets} đề này
               </label>
@@ -2310,12 +2387,12 @@ function renderBlueprintEditor() {
                   ? `<input id="bp-new-folder-name" class="input" type="text" value="${escapeHtml(f.newFolderName)}" placeholder="Tên thư mục mới..." maxlength="80" />`
                   : ""
               }
-            `
-              : ""
-          }
-        </div>
+            </div>
+          `
+            : ""
+        }
 
-        <div class="field" ${numSets > 1 && f.createNewFolder ? 'style="opacity:0.5;pointer-events:none;"' : ""}>
+        <div class="field" ${showBatchFolderToggle && f.createNewFolder ? 'style="opacity:0.5;pointer-events:none;"' : ""}>
           <label for="bp-folder-select">Lưu vào thư mục</label>
           <select id="bp-folder-select" class="select">${folderOptions}</select>
         </div>
@@ -2366,11 +2443,13 @@ function renderBlueprintEditor() {
           class="btn btn-primary btn-lg w-full"
           id="generate-quiz-btn"
           data-action="generate-quiz"
-          ${totalQuestions <= 0 || totalQuestions > maxAllowed || bankInsufficient || state.isGenerating ? "disabled" : ""}
+          ${totalQuestions <= 0 || overPerQuizCap || bankInsufficient || state.isGenerating ? "disabled" : ""}
         >
           ${
             state.isGenerating
-              ? `<span class="spinner spinner-sm"></span> Đang tạo ${numSets > 1 ? `bộ ${numSets} đề (${grandTotalNeeded} câu)` : `${totalQuestions} câu hỏi`}...`
+              ? `<span class="spinner spinner-sm"></span> Đang tạo ${isPerTopic ? `${numSets} đề theo từng chương (${grandTotalNeeded} câu)` : numSets > 1 ? `bộ ${numSets} đề (${grandTotalNeeded} câu)` : `${totalQuestions} câu hỏi`}...`
+              : isPerTopic
+              ? `${icon("layers", 18)} Tạo ${numSets} đề riêng theo ${numSets} chương (${grandTotalNeeded} câu)`
               : numSets > 1
               ? `${icon("layers", 18)} Tạo bộ ${numSets} đề không trùng câu (${grandTotalNeeded} câu)`
               : `${icon("sparkles", 18)} Tạo đề (${totalQuestions} câu · ${f.durationMinutes}p)`
@@ -4855,6 +4934,7 @@ function bindWorkspaceEvents() {
       title: f.title,
       durationMinutes: f.durationMinutes,
       numSets: f.numSets,
+      batchMode: f.batchMode,
       createNewFolder: f.createNewFolder,
       newFolderName: f.newFolderName,
       topics: f.topics.map((t) => ({ ...t, key_concepts: [...(t.key_concepts || [])] })),
@@ -4880,6 +4960,7 @@ function bindWorkspaceEvents() {
         title: f.title,
         duration_minutes: f.durationMinutes,
         num_sets: f.numSets,
+        batch_mode: f.batchMode || "mixed",
         topics: f.topics,
         difficulty_mix: f.difficultyMix,
         custom_instructions: f.customInstructions,
@@ -4894,13 +4975,25 @@ function bindWorkspaceEvents() {
         f.durationMinutes = res.updated_duration_minutes;
         appliedAny = true;
       }
+      if (res.updated_batch_mode && res.updated_batch_mode !== f.batchMode) {
+        f.batchMode = res.updated_batch_mode;
+        if (f.batchMode === "per_topic" && !state.appendToExistingFolderId) {
+          f.createNewFolder = true;
+          const activeLen = f.topics.filter((t) => t.enabled && t.question_count > 0).length || f.topics.length;
+          f.newFolderName = `${(f.title || "Bộ đề").slice(0, 42)} — ${activeLen} đề theo chương`;
+        }
+        appliedAny = true;
+      }
       if (res.updated_num_sets && res.updated_num_sets !== f.numSets) {
         const prevSets = f.numSets;
         f.numSets = res.updated_num_sets;
         if (f.numSets > 1 && prevSets <= 1 && !state.appendToExistingFolderId) {
           f.createNewFolder = true;
-          f.newFolderName = `${(f.title || "Bộ đề").slice(0, 45)} — Bộ ${f.numSets} đề`;
-        } else if (f.numSets <= 1) {
+          f.newFolderName =
+            f.batchMode === "per_topic"
+              ? `${(f.title || "Bộ đề").slice(0, 42)} — ${f.numSets} đề theo chương`
+              : `${(f.title || "Bộ đề").slice(0, 45)} — Bộ ${f.numSets} đề`;
+        } else if (f.numSets <= 1 && f.batchMode !== "per_topic") {
           f.createNewFolder = false;
         }
         appliedAny = true;
@@ -4998,6 +5091,7 @@ function bindWorkspaceEvents() {
       state.bpForm.title = snap.title;
       state.bpForm.durationMinutes = snap.durationMinutes;
       state.bpForm.numSets = snap.numSets;
+      state.bpForm.batchMode = snap.batchMode || "mixed";
       state.bpForm.createNewFolder = snap.createNewFolder;
       state.bpForm.newFolderName = snap.newFolderName;
       state.bpForm.topics = snap.topics.map((t) => ({ ...t, key_concepts: [...(t.key_concepts || [])] }));
@@ -5148,10 +5242,47 @@ function bindWorkspaceEvents() {
     state.bpForm.customInstructions = e.target.value;
   });
 
+  appEl.querySelectorAll('[data-action="set-batch-mode"]').forEach((b) =>
+    b.addEventListener("click", () => {
+      const nextMode = b.dataset.mode === "per_topic" ? "per_topic" : "mixed";
+      const bp = state.blueprint;
+      const isBank = bp && bp.source_mode === "mcq_bank" && bp.question_bank_count > 0;
+      state.bpForm.batchMode = nextMode;
+      if (nextMode === "per_topic") {
+        const activeCount = state.bpForm.topics.filter((t) => t.enabled && t.question_count > 0).length;
+        state.bpForm.numSets = Math.max(1, activeCount);
+        if (isBank) {
+          // Default each enabled chapter to its full available bank count so every chapter quiz is complete
+          state.bpForm.topics.forEach((t) => {
+            if (t.enabled && t.available_count != null) {
+              t.question_count = Math.max(1, Math.min(500, Number(t.available_count)));
+            }
+          });
+        }
+        if (!state.appendToExistingFolderId) {
+          state.bpForm.createNewFolder = true;
+          state.bpForm.newFolderName = `${(state.bpForm.title || "Bộ đề").slice(0, 42)} — ${state.bpForm.numSets} đề theo chương`;
+        }
+      }
+      render();
+    })
+  );
+
+  appEl.querySelector('[data-action="fill-all-per-topic"]')?.addEventListener("click", () => {
+    state.bpForm.topics.forEach((t) => {
+      if (t.enabled && t.available_count != null) {
+        t.question_count = Math.max(1, Math.min(500, Number(t.available_count)));
+      }
+    });
+    render();
+  });
+
   appEl.querySelector('[data-action="generate-quiz"]')?.addEventListener("click", async () => {
     if (state.isGenerating) return;
     const f = state.bpForm;
-    const numSets = Math.max(1, Number(f.numSets || 1));
+    const isPerTopic = f.batchMode === "per_topic";
+    const enabledCount = (f.topics || []).filter((t) => t.enabled && Number(t.question_count || 0) > 0).length;
+    const numSets = isPerTopic ? Math.max(1, enabledCount) : Math.max(1, Number(f.numSets || 1));
     state.isGenerating = true;
     render();
     let genElapsed = 0;
@@ -5159,7 +5290,7 @@ function bindWorkspaceEvents() {
       genElapsed += 1;
       const btn = document.getElementById("generate-quiz-btn");
       if (btn) {
-        btn.innerHTML = `<span class="spinner spinner-sm"></span> Đang tạo ${numSets > 1 ? `bộ ${numSets} đề` : "bộ đề"}... (${genElapsed}s)`;
+        btn.innerHTML = `<span class="spinner spinner-sm"></span> Đang tạo ${isPerTopic ? `${numSets} đề theo chương` : numSets > 1 ? `bộ ${numSets} đề` : "bộ đề"}... (${genElapsed}s)`;
       }
     }, 1000);
     try {
@@ -5172,13 +5303,15 @@ function bindWorkspaceEvents() {
         difficulty_mix: f.difficultyMix,
         custom_instructions: f.customInstructions,
         num_sets: numSets,
+        batch_mode: isPerTopic ? "per_topic" : "mixed",
         create_new_folder_name:
-          numSets > 1 && f.createNewFolder
-            ? f.newFolderName.trim() || `${f.title.trim()} — Bộ ${numSets} đề`
+          (isPerTopic || numSets > 1) && f.createNewFolder
+            ? f.newFolderName.trim() ||
+              (isPerTopic ? `${f.title.trim()} — ${numSets} đề theo chương` : `${f.title.trim()} — Bộ ${numSets} đề`)
             : null,
         use_demo: Boolean(state.blueprint.is_demo && !(state.identify && state.identify.ai_configured)),
       };
-      if (numSets > 1) {
+      if (isPerTopic || numSets > 1) {
         const res = await api.generateBatchQuizzes(payload);
         state.appendToExistingFolderId = "";
         await refreshWorkspaceData();
@@ -5186,7 +5319,9 @@ function bindWorkspaceEvents() {
         state.view = "dashboard";
         setHash(`#/folder/${res.folder_id}`);
         showToast(
-          `Đã tạo thành công ${res.total_sets} bộ đề (${res.unique_questions_used} câu không trùng lặp) vào thư mục "${res.folder_name}"!`,
+          isPerTopic
+            ? `Đã tạo thành công ${res.total_sets} đề riêng tương ứng từng chương (${res.unique_questions_used} câu) vào thư mục "${res.folder_name}"!`
+            : `Đã tạo thành công ${res.total_sets} bộ đề (${res.unique_questions_used} câu không trùng lặp) vào thư mục "${res.folder_name}"!`,
           "success"
         );
         if (res.note) showToast(res.note, "info");

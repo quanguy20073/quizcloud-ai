@@ -281,6 +281,7 @@ class BlueprintChatRequest(BaseModel):
     title: str = Field(default="", max_length=160)
     duration_minutes: int = Field(default=15, ge=1, le=240)
     num_sets: int = Field(default=1, ge=1, le=30)
+    batch_mode: Literal["mixed", "per_topic"] = "mixed"
     topics: List[BlueprintTopic] = Field(default_factory=list)
     difficulty_mix: DifficultyMix = Field(default_factory=DifficultyMix)
     custom_instructions: str = Field(default="", max_length=2500)
@@ -300,6 +301,7 @@ class BlueprintChatResponse(BaseModel):
     updated_title: Optional[str] = None
     updated_duration_minutes: Optional[int] = None
     updated_num_sets: Optional[int] = None
+    updated_batch_mode: Optional[Literal["mixed", "per_topic"]] = None
     updated_difficulty_mix: Optional[DifficultyMix] = None
     updated_topics: Optional[List[BlueprintTopic]] = None
     updated_custom_instructions: str = ""
@@ -315,6 +317,7 @@ class GenerateQuizRequest(BaseModel):
     difficulty_mix: DifficultyMix = Field(default_factory=DifficultyMix)
     custom_instructions: str = Field(default="", max_length=2500)
     num_sets: int = Field(default=1, ge=1, le=30)
+    batch_mode: Literal["mixed", "per_topic"] = "mixed"
     create_new_folder_name: Optional[str] = Field(default=None, max_length=80)
     use_demo: bool = False
 
