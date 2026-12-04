@@ -172,6 +172,11 @@ export const api = {
       method: "POST",
     }),
   getBlueprint: (id) => request(`/api/blueprints/${encodeURIComponent(id)}`),
+  chatBlueprint: (id, payload) =>
+    request(`/api/blueprints/${encodeURIComponent(id)}/chat`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   generateQuiz: (payload) =>
     request("/api/quizzes/generate", {

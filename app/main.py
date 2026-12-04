@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from app.ai_service import (
     analyze_document_with_ai,
     build_blueprint_from_mcq_bank,
+    chat_refine_blueprint_with_ai,
     demo_analyze_sample,
     demo_generate_quiz,
     explain_quiz_batch_with_ai,
@@ -44,6 +45,8 @@ from app.models import (
     AttemptOut,
     AttemptResultOut,
     BatchGenerateResponse,
+    BlueprintChatRequest,
+    BlueprintChatResponse,
     BlueprintOut,
     ExplainQuestionRequest,
     ExplainQuestionResponse,
@@ -988,6 +991,42 @@ def get_blueprint(blueprint_id: str, user: Dict[str, Any] = Depends(get_owner_us
     if not bp or bp["user_id"] != user["id"]:
         raise HTTPException(status_code=404, detail="Không tìm thấy bố cục kiến thức này.")
     return _to_blueprint_out(bp)
+
+
+@app.post("/api/blueprints/{blueprint_id}/chat", response_model=BlueprintChatResponse)
+def chat_refine_blueprint(
+    blueprint_id: str,
+    body: BlueprintChatRequest,
+    user: Dict[str, Any] = Depends(get_owner_user),
+) -> BlueprintChatResponse:
+    settings = get_settings()
+    storage = get_storage(settings)
+    bp = storage.get_blueprint(blueprint_id)
+    if not bp or bp["user_id"] != user["id"]:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bố cục kiến thức này.")
+
+    if not settings.is_ai_configured and not settings.allow_demo_mode:
+        raise HTTPException(status_code=503, detail="Chưa cấu hình GEMINI_API_KEY để chat với AI.")
+
+    try:
+        res = chat_refine_blueprint_with_ai(
+            bp=bp,
+            message=body.message,
+            history=[m.model_dump() for m in body.history],
+            current_title=body.title or bp.get("document_title", ""),
+            current_duration=body.duration_minutes,
+            current_num_sets=body.num_sets,
+            current_topics=[t.model_dump() for t in body.topics] if body.topics else list(bp.get("topics") or []),
+            current_difficulty_mix=body.difficulty_mix.model_dump(),
+            current_instructions=body.custom_instructions,
+            settings=settings,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Trợ lý AI gặp lỗi khi xử lý yêu cầu: {exc}")
+
+    return BlueprintChatResponse(**res)
 
 
 # ==============================================================================

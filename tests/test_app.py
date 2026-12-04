@@ -1472,6 +1472,122 @@ def test_mcq_bank_deduplication_and_single_quiz_folder_exclusion(client):
     assert len(stems_2) == 5
 
 
+def test_blueprint_ai_chat_refinement_both_demo_and_ai_modes(client, monkeypatch):
+    """Owner can chat with AI on Step 2 (Blueprint) to update topics, counts, difficulty, duration, sets, and custom instructions; guests are blocked (403)."""
+    import json
+    from types import SimpleNamespace
+    from app import ai_service
+
+    owner = client.post("/api/auth/register", json={"display_name": "Chat Owner"}).json()
+    guest = client.post("/api/auth/register", json={"display_name": "Chat Guest", "guest_mode": True}).json()
+    h_owner = {"X-Device-Token": owner["device_token"]}
+    h_guest = {"X-Device-Token": guest["device_token"]}
+
+    folder = client.post("/api/folders", json={"name": "Môn Test Chat"}, headers=h_owner).json()
+    bp = client.post(f"/api/blueprints/sample?folder_id={folder['id']}", headers=h_owner).json()
+
+    # 1. Guest MUST be blocked (403)
+    g_res = client.post(
+        f"/api/blueprints/{bp['id']}/chat",
+        json={"message": "Tăng lên 30 câu"},
+        headers=h_guest,
+    )
+    assert g_res.status_code == 403
+
+    # 2. Fallback / Demo mode (no GEMINI_API_KEY) still parses concrete numbers & merges custom instructions
+    from app.config import Settings, get_settings
+    from app import main as app_main
+
+    demo_settings = Settings(gemini_api_key="", google_api_key="", allow_demo_mode=True)
+    monkeypatch.setattr(app_main, "get_settings", lambda: demo_settings)
+
+    res_demo = client.post(
+        f"/api/blueprints/{bp['id']}/chat",
+        json={
+            "message": "Tạo 3 đề, mỗi đề 24 câu trong 45 phút, tắt chương 2 và tăng vận dụng, thêm câu hỏi tình huống",
+            "title": bp["document_title"],
+            "duration_minutes": bp["suggested_duration_minutes"],
+            "num_sets": 1,
+            "topics": bp["topics"],
+            "difficulty_mix": {"easy": 30, "medium": 50, "hard": 20},
+            "custom_instructions": "",
+        },
+        headers=h_owner,
+    )
+    assert res_demo.status_code == 200, res_demo.text
+    d = res_demo.json()
+    assert d["used_ai"] is False
+    assert d["updated_duration_minutes"] == 45
+    assert d["updated_num_sets"] == 3
+    assert d["updated_difficulty_mix"]["hard"] == 40
+    assert d["updated_topics"] is not None
+    assert d["updated_topics"][1]["enabled"] is False
+    assert d["updated_topics"][1]["question_count"] == 0
+    assert sum(t["question_count"] for t in d["updated_topics"] if t["enabled"]) == 24
+    assert "tình huống" in d["updated_custom_instructions"]
+
+    # 3. Real AI path (mocked Gemini structured JSON response) updates fields & sanitizes values safely
+    class FakeChatInteractions:
+        def create(self, **kwargs):
+            payload = {
+                "reply": "Mình đã đổi tên đề, tăng lên 35 câu, điều chỉnh độ khó vận dụng lên 40% và thêm yêu cầu câu bẫy phủ định!",
+                "changes_summary": ["Đổi tên đề", "Tổng câu: 35 câu", "Vận dụng: 40%", "+ Câu bẫy phủ định"],
+                "apply_title": True,
+                "updated_title": "Đề Ôn Giữa Kỳ AI & Mạng",
+                "apply_duration": True,
+                "updated_duration_minutes": 40,
+                "apply_num_sets": True,
+                "updated_num_sets": 2,
+                "apply_difficulty_mix": True,
+                "difficulty_easy": 20,
+                "difficulty_medium": 40,
+                "difficulty_hard": 40,
+                "apply_topics": True,
+                "updated_topics": [
+                    {"id": bp["topics"][0]["id"], "title": bp["topics"][0]["title"], "question_count": 20, "enabled": True},
+                    {"id": bp["topics"][1]["id"], "title": bp["topics"][1]["title"], "question_count": 15, "enabled": True},
+                    {"id": bp["topics"][2]["id"], "title": bp["topics"][2]["title"], "question_count": 0, "enabled": False},
+                ],
+                "updated_custom_instructions": "- Ra nhiều câu hỏi bẫy phủ định (KHÔNG đúng / ngoại trừ).\n- Giải thích ngắn gọn 2 câu.",
+            }
+            return SimpleNamespace(output_text=json.dumps(payload, ensure_ascii=False))
+
+    class FakeChatClient:
+        def __init__(self, **kwargs):
+            self.interactions = FakeChatInteractions()
+
+    ai_settings = Settings(gemini_api_key="test-fake-chat-key", allow_demo_mode=True)
+    monkeypatch.setattr(app_main, "get_settings", lambda: ai_settings)
+    monkeypatch.setattr(ai_service.genai, "Client", FakeChatClient)
+
+    res_ai = client.post(
+        f"/api/blueprints/{bp['id']}/chat",
+        json={
+            "message": "Đổi tên thành Đề Ôn Giữa Kỳ AI & Mạng, lấy 35 câu trong 40 phút chia 2 đề, tắt phần 3 và thêm câu bẫy phủ định",
+            "history": [{"role": "user", "content": "Xin chào"}, {"role": "assistant", "content": "Chào bạn!"}],
+            "title": bp["document_title"],
+            "duration_minutes": 15,
+            "num_sets": 1,
+            "topics": bp["topics"],
+            "difficulty_mix": {"easy": 30, "medium": 50, "hard": 20},
+            "custom_instructions": "",
+        },
+        headers=h_owner,
+    )
+    assert res_ai.status_code == 200, res_ai.text
+    ai_out = res_ai.json()
+    assert ai_out["used_ai"] is True
+    assert ai_out["updated_title"] == "Đề Ôn Giữa Kỳ AI & Mạng"
+    assert ai_out["updated_duration_minutes"] == 40
+    assert ai_out["updated_num_sets"] == 2
+    assert ai_out["updated_difficulty_mix"] == {"easy": 20, "medium": 40, "hard": 40}
+    assert len(ai_out["updated_topics"]) == 3
+    assert ai_out["updated_topics"][0]["question_count"] == 20
+    assert ai_out["updated_topics"][2]["enabled"] is False
+    assert "phủ định" in ai_out["updated_custom_instructions"]
+
+
+
 
 
 

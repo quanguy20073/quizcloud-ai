@@ -1,6 +1,6 @@
-import { api, getStoredToken, setFolderAccessToken, setStoredToken } from "./api.js?v=13";
-import { icon } from "./icons.js?v=13";
-import { escapeHtml, renderRichText } from "./markdown.js?v=13";
+import { api, getStoredToken, setFolderAccessToken, setStoredToken } from "./api.js?v=15";
+import { icon } from "./icons.js?v=15";
+import { escapeHtml, renderRichText } from "./markdown.js?v=15";
 
 const FOLDER_COLORS = [
   "#7C3AED",
@@ -78,6 +78,9 @@ const state = {
     difficultyMix: { easy: 30, medium: 50, hard: 20 },
     customInstructions: "",
     showExtractedPreview: false,
+    chatMessages: [],
+    chatDraft: "",
+    chatSending: false,
   },
   isGenerating: false,
 
@@ -526,6 +529,9 @@ function loadBlueprintIntoEditor(bp) {
     difficultyMix: { easy: 30, medium: 50, hard: 20 },
     customInstructions: "",
     showExtractedPreview: false,
+    chatMessages: [],
+    chatDraft: "",
+    chatSending: false,
   };
 }
 
@@ -1958,6 +1964,128 @@ function renderCreateStep1() {
 // View 3: Step 2 — Interactive Knowledge Blueprint & Exam Setup
 // ============================================================================
 
+function renderBlueprintChatCard(bp, f, isBank) {
+  const msgs = Array.isArray(f.chatMessages) ? f.chatMessages : [];
+  const suggestions = isBank
+    ? [
+        "Chia thành 5 đề không trùng, mỗi đề 30 câu",
+        "Chỉ lấy 2 chương đầu, tắt các chương còn lại",
+        "Đặt thời gian 45 phút cho mỗi đề",
+        "Gợi ý cách chia số câu hợp lý từ ngân hàng này",
+      ]
+    : [
+        "Tăng câu vận dụng & tình huống thực tế lên 40%",
+        "Thêm câu hỏi bẫy phủ định (KHÔNG đúng / ngoại trừ)",
+        "Tạo 3 bộ đề, mỗi đề 30 câu trong 30 phút",
+        "Tập trung khái niệm cốt lõi, công thức & giải thích ngắn gọn",
+      ];
+
+  return `
+    <section class="card card-padded col bp-chat-card" style="gap:12px;">
+      <div class="bp-chat-header">
+        <div class="bp-chat-title-wrap">
+          <span class="bp-chat-avatar">${icon("messageCircle", 18)}</span>
+          <div>
+            <div class="row" style="gap:8px;">
+              <h2 style="margin:0;font-size:1.02rem;">Chat với AI để thêm yêu cầu tạo đề</h2>
+              <span class="badge badge-primary">${icon("sparkles", 12)} Trợ lý thiết kế đề</span>
+            </div>
+            <p class="text-xs muted" style="margin:2px 0 0;">
+              Nhắn tự nhiên để đổi số câu, bật/tắt chương, chia nhiều đề, chỉnh độ khó hoặc thêm yêu cầu riêng — bảng thiết lập tự động cập nhật theo.
+            </p>
+          </div>
+        </div>
+        ${
+          msgs.length > 0
+            ? `<button type="button" class="btn btn-ghost btn-sm" data-action="clear-bp-chat" ${f.chatSending ? "disabled" : ""}>Xóa chat</button>`
+            : ""
+        }
+      </div>
+
+      ${
+        msgs.length > 0
+          ? `
+            <div class="bp-chat-messages" id="bp-chat-messages">
+              ${msgs
+                .map((m, idx) => {
+                  const changes = Array.isArray(m.changes_summary) ? m.changes_summary : [];
+                  return `
+                    <div class="bp-chat-msg ${m.role === "user" ? "user" : "assistant"}">
+                      <div class="bp-chat-bubble">${escapeHtml(m.content)}</div>
+                      ${
+                        m.role === "assistant" && changes.length > 0
+                          ? `
+                            <div class="bp-chat-changes">
+                              ${changes
+                                .map(
+                                  (c) =>
+                                    `<span class="bp-chat-change-pill ${m.undone ? "undone" : ""}">${icon("check", 12)} ${escapeHtml(c)}</span>`
+                                )
+                                .join("")}
+                              ${
+                                m.undoSnapshot && !m.undone
+                                  ? `<button type="button" class="btn btn-ghost btn-sm" style="padding:2px 8px;font-size:0.74rem;" data-action="undo-bp-chat" data-idx="${idx}">${icon("undo", 12)} Hoàn tác</button>`
+                                  : m.undone
+                                  ? `<span class="text-xs muted">Đã hoàn tác</span>`
+                                  : ""
+                              }
+                            </div>
+                          `
+                          : ""
+                      }
+                    </div>
+                  `;
+                })
+                .join("")}
+              ${
+                f.chatSending
+                  ? `
+                    <div class="bp-chat-msg assistant">
+                      <div class="bp-chat-bubble row" style="gap:8px;">
+                        <span class="spinner spinner-sm"></span>
+                        <span>AI đang đọc yêu cầu và cập nhật bố cục đề...</span>
+                      </div>
+                    </div>
+                  `
+                  : ""
+              }
+            </div>
+          `
+          : ""
+      }
+
+      <div class="bp-chat-suggestions">
+        ${suggestions
+          .map(
+            (s) =>
+              `<button type="button" class="bp-chat-chip" data-action="bp-chat-suggest" data-text="${escapeHtml(s)}" ${f.chatSending ? "disabled" : ""}>${escapeHtml(s)}</button>`
+          )
+          .join("")}
+      </div>
+
+      <div class="bp-chat-input-row">
+        <textarea
+          id="bp-chat-input"
+          class="bp-chat-input"
+          rows="1"
+          placeholder="Nhập yêu cầu cho AI (vd: 'Tăng lên 40 câu, tập trung chương 2, ra nhiều câu tình huống thực tế')... Enter để gửi"
+          ${f.chatSending ? "disabled" : ""}
+        >${escapeHtml(f.chatDraft || "")}</textarea>
+        <button
+          type="button"
+          class="btn btn-primary"
+          id="bp-chat-send-btn"
+          data-action="send-bp-chat"
+          ${f.chatSending ? "disabled" : ""}
+          style="height:44px;padding:0 16px;flex-shrink:0;"
+        >
+          ${f.chatSending ? `<span class="spinner spinner-sm"></span>` : `${icon("send", 15)} Gửi`}
+        </button>
+      </div>
+    </section>
+  `;
+}
+
 function renderBlueprintEditor() {
   const bp = state.blueprint;
   const f = state.bpForm;
@@ -2027,8 +2155,11 @@ function renderBlueprintEditor() {
     </div>
 
     <div class="blueprint-grid">
-      <!-- Left: Editable Knowledge Topics Matrix -->
-      <section class="card card-padded col" style="gap:14px;">
+      <!-- Left: AI Chat Co-Pilot + Editable Knowledge Topics Matrix -->
+      <div class="col" style="gap:16px;">
+        ${renderBlueprintChatCard(bp, f, isBank)}
+
+        <section class="card card-padded col" style="gap:14px;">
         <div class="row-between">
           <div>
             <h2 style="margin:0;font-size:1.08rem;">Phân bổ kiến thức trong bài thi</h2>
@@ -2104,7 +2235,8 @@ function renderBlueprintEditor() {
         <button class="btn btn-secondary btn-sm" style="align-self:flex-start;" data-action="add-custom-topic">
           ${icon("plus", 15)} Thêm chủ đề kiến thức tùy chỉnh
         </button>
-      </section>
+        </section>
+      </div>
 
       <!-- Right: Exam Config & Generate CTA -->
       <aside class="card card-padded col" style="gap:16px;position:sticky;top:82px;">
@@ -4707,6 +4839,176 @@ function bindWorkspaceEvents() {
   });
 
   // Step 2: Blueprint editor events
+  const scrollBpChatToBottom = () => {
+    const box = document.getElementById("bp-chat-messages");
+    if (box) box.scrollTop = box.scrollHeight;
+  };
+  scrollBpChatToBottom();
+
+  const sendBlueprintChatMessage = async (overrideText = null) => {
+    const f = state.bpForm;
+    if (!state.blueprint || f.chatSending) return;
+    const text = String(overrideText !== null ? overrideText : f.chatDraft || "").trim();
+    if (!text) return;
+
+    const snapshot = {
+      title: f.title,
+      durationMinutes: f.durationMinutes,
+      numSets: f.numSets,
+      createNewFolder: f.createNewFolder,
+      newFolderName: f.newFolderName,
+      topics: f.topics.map((t) => ({ ...t, key_concepts: [...(t.key_concepts || [])] })),
+      difficultyMix: { ...f.difficultyMix },
+      customInstructions: f.customInstructions,
+    };
+
+    const historyPayload = (f.chatMessages || [])
+      .filter((m) => m && (m.role === "user" || m.role === "assistant") && m.content)
+      .slice(-12)
+      .map((m) => ({ role: m.role, content: m.content }));
+
+    f.chatMessages = [...(f.chatMessages || []), { role: "user", content: text }];
+    f.chatDraft = "";
+    f.chatSending = true;
+    render();
+    scrollBpChatToBottom();
+
+    try {
+      const res = await api.chatBlueprint(state.blueprint.id, {
+        message: text,
+        history: historyPayload,
+        title: f.title,
+        duration_minutes: f.durationMinutes,
+        num_sets: f.numSets,
+        topics: f.topics,
+        difficulty_mix: f.difficultyMix,
+        custom_instructions: f.customInstructions,
+      });
+
+      let appliedAny = false;
+      if (res.updated_title && res.updated_title !== f.title) {
+        f.title = res.updated_title;
+        appliedAny = true;
+      }
+      if (res.updated_duration_minutes && res.updated_duration_minutes !== f.durationMinutes) {
+        f.durationMinutes = res.updated_duration_minutes;
+        appliedAny = true;
+      }
+      if (res.updated_num_sets && res.updated_num_sets !== f.numSets) {
+        const prevSets = f.numSets;
+        f.numSets = res.updated_num_sets;
+        if (f.numSets > 1 && prevSets <= 1 && !state.appendToExistingFolderId) {
+          f.createNewFolder = true;
+          f.newFolderName = `${(f.title || "Bộ đề").slice(0, 45)} — Bộ ${f.numSets} đề`;
+        } else if (f.numSets <= 1) {
+          f.createNewFolder = false;
+        }
+        appliedAny = true;
+      }
+      if (res.updated_difficulty_mix) {
+        f.difficultyMix = {
+          easy: Number(res.updated_difficulty_mix.easy ?? f.difficultyMix.easy),
+          medium: Number(res.updated_difficulty_mix.medium ?? f.difficultyMix.medium),
+          hard: Number(res.updated_difficulty_mix.hard ?? f.difficultyMix.hard),
+        };
+        appliedAny = true;
+      }
+      if (Array.isArray(res.updated_topics) && res.updated_topics.length > 0) {
+        f.topics = res.updated_topics.map((t, idx) => ({
+          id: t.id || `topic_${idx + 1}`,
+          title: t.title || `Chủ đề ${idx + 1}`,
+          description: t.description || "",
+          key_concepts: Array.isArray(t.key_concepts) ? [...t.key_concepts] : [],
+          question_count: Number(t.question_count ?? 0),
+          available_count: t.available_count ?? null,
+          enabled: t.enabled !== false && Number(t.question_count ?? 0) > 0,
+        }));
+        appliedAny = true;
+      }
+      if (typeof res.updated_custom_instructions === "string" && res.updated_custom_instructions !== f.customInstructions) {
+        f.customInstructions = res.updated_custom_instructions;
+        appliedAny = true;
+      }
+
+      f.chatMessages.push({
+        role: "assistant",
+        content: res.reply || "Đã cập nhật yêu cầu tạo đề cho bạn.",
+        changes_summary: Array.isArray(res.changes_summary) ? res.changes_summary : [],
+        undoSnapshot: appliedAny ? snapshot : null,
+        undone: false,
+      });
+
+      if (appliedAny) {
+        showToast("AI đã cập nhật thiết lập & yêu cầu tạo đề!", "success");
+      }
+    } catch (err) {
+      if (err.message && err.message.includes("GEMINI_API_KEY")) {
+        openAiKeyModal(err.message);
+      } else {
+        showToast(err.message, "error");
+      }
+      f.chatMessages.push({
+        role: "assistant",
+        content: `Xin lỗi, không xử lý được tin nhắn vừa rồi: ${err.message}`,
+        changes_summary: [],
+      });
+    } finally {
+      f.chatSending = false;
+      render();
+      scrollBpChatToBottom();
+      const inp = document.getElementById("bp-chat-input");
+      if (inp) inp.focus();
+    }
+  };
+
+  const bpChatInput = document.getElementById("bp-chat-input");
+  if (bpChatInput) {
+    bpChatInput.addEventListener("input", (e) => {
+      state.bpForm.chatDraft = e.target.value;
+    });
+    bpChatInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendBlueprintChatMessage();
+      }
+    });
+  }
+
+  appEl.querySelector('[data-action="send-bp-chat"]')?.addEventListener("click", () => {
+    sendBlueprintChatMessage();
+  });
+
+  appEl.querySelectorAll('[data-action="bp-chat-suggest"]').forEach((b) =>
+    b.addEventListener("click", () => {
+      sendBlueprintChatMessage(b.dataset.text || "");
+    })
+  );
+
+  appEl.querySelector('[data-action="clear-bp-chat"]')?.addEventListener("click", () => {
+    state.bpForm.chatMessages = [];
+    render();
+  });
+
+  appEl.querySelectorAll('[data-action="undo-bp-chat"]').forEach((b) =>
+    b.addEventListener("click", () => {
+      const idx = Number(b.dataset.idx);
+      const msg = state.bpForm.chatMessages && state.bpForm.chatMessages[idx];
+      if (!msg || !msg.undoSnapshot || msg.undone) return;
+      const snap = msg.undoSnapshot;
+      state.bpForm.title = snap.title;
+      state.bpForm.durationMinutes = snap.durationMinutes;
+      state.bpForm.numSets = snap.numSets;
+      state.bpForm.createNewFolder = snap.createNewFolder;
+      state.bpForm.newFolderName = snap.newFolderName;
+      state.bpForm.topics = snap.topics.map((t) => ({ ...t, key_concepts: [...(t.key_concepts || [])] }));
+      state.bpForm.difficultyMix = { ...snap.difficultyMix };
+      state.bpForm.customInstructions = snap.customInstructions;
+      msg.undone = true;
+      showToast("Đã hoàn tác thay đổi của AI!", "info");
+      render();
+    })
+  );
+
   appEl.querySelector('[data-action="toggle-extracted-preview"]')?.addEventListener("click", () => {
     state.bpForm.showExtractedPreview = !state.bpForm.showExtractedPreview;
     render();

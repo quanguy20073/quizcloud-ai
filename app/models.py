@@ -270,6 +270,42 @@ class DifficultyMix(BaseModel):
     hard: int = Field(default=20, ge=0, le=100)
 
 
+class BlueprintChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., min_length=1, max_length=2500)
+
+
+class BlueprintChatRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=2000)
+    history: List[BlueprintChatMessage] = Field(default_factory=list, max_length=20)
+    title: str = Field(default="", max_length=160)
+    duration_minutes: int = Field(default=15, ge=1, le=240)
+    num_sets: int = Field(default=1, ge=1, le=30)
+    topics: List[BlueprintTopic] = Field(default_factory=list)
+    difficulty_mix: DifficultyMix = Field(default_factory=DifficultyMix)
+    custom_instructions: str = Field(default="", max_length=2500)
+
+    @field_validator("message")
+    @classmethod
+    def clean_message(cls, v: str) -> str:
+        cleaned = normalize_vn(v).strip()
+        if not cleaned:
+            raise ValueError("Nội dung tin nhắn không được để trống")
+        return cleaned
+
+
+class BlueprintChatResponse(BaseModel):
+    reply: str
+    changes_summary: List[str] = Field(default_factory=list)
+    updated_title: Optional[str] = None
+    updated_duration_minutes: Optional[int] = None
+    updated_num_sets: Optional[int] = None
+    updated_difficulty_mix: Optional[DifficultyMix] = None
+    updated_topics: Optional[List[BlueprintTopic]] = None
+    updated_custom_instructions: str = ""
+    used_ai: bool = True
+
+
 class GenerateQuizRequest(BaseModel):
     blueprint_id: str
     folder_id: str
@@ -277,7 +313,7 @@ class GenerateQuizRequest(BaseModel):
     duration_minutes: int = Field(default=15, ge=1, le=240)
     topics: List[BlueprintTopic] = Field(..., min_length=1)
     difficulty_mix: DifficultyMix = Field(default_factory=DifficultyMix)
-    custom_instructions: str = Field(default="", max_length=1000)
+    custom_instructions: str = Field(default="", max_length=2500)
     num_sets: int = Field(default=1, ge=1, le=30)
     create_new_folder_name: Optional[str] = Field(default=None, max_length=80)
     use_demo: bool = False

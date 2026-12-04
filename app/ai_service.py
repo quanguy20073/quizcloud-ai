@@ -1718,3 +1718,380 @@ def explain_quiz_batch_with_ai(
         "used_reference_titles": all_ref_titles if used_any_ref else [],
     }
 
+
+# ==============================================================================
+# INTERACTIVE AI BLUEPRINT CO-PILOT CHAT (Chat với AI để tinh chỉnh yêu cầu tạo đề)
+# ==============================================================================
+
+BLUEPRINT_CHAT_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "reply": {
+            "type": "string",
+            "description": "Câu trả lời thân thiện, súc tích (1-4 câu) bằng tiếng Việt xác nhận đã hiểu yêu cầu, giải thích ngắn gọn thay đổi đã áp dụng hoặc tư vấn cấu trúc đề thi.",
+        },
+        "changes_summary": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Danh sách 0-6 nhãn ngắn gọn mô tả chính xác các thay đổi đã áp dụng (ví dụ: 'Tổng câu: 40 câu', 'Tắt Chương 4', 'Vận dụng: 40%', '+ Yêu cầu câu tình huống'). Để rỗng nếu chỉ tư vấn.",
+        },
+        "apply_title": {"type": "boolean", "description": "true nếu người dùng yêu cầu đổi tên bộ đề"},
+        "updated_title": {"type": "string", "description": "Tên đề mới (khi apply_title=true)"},
+        "apply_duration": {"type": "boolean", "description": "true nếu người dùng yêu cầu đổi thời gian làm bài"},
+        "updated_duration_minutes": {"type": "integer", "description": "Số phút mới (1-240, khi apply_duration=true)"},
+        "apply_num_sets": {"type": "boolean", "description": "true nếu người dùng yêu cầu đổi số bộ đề muốn tạo"},
+        "updated_num_sets": {"type": "integer", "description": "Số bộ đề mới (khi apply_num_sets=true)"},
+        "apply_difficulty_mix": {"type": "boolean", "description": "true nếu người dùng yêu cầu đổi tỷ lệ độ khó"},
+        "difficulty_easy": {"type": "integer", "description": "% Nhận biết (0-100)"},
+        "difficulty_medium": {"type": "integer", "description": "% Thông hiểu (0-100)"},
+        "difficulty_hard": {"type": "integer", "description": "% Vận dụng (0-100)"},
+        "apply_topics": {
+            "type": "boolean",
+            "description": "true nếu người dùng yêu cầu đổi số lượng câu, bật/tắt chủ đề, đổi tên hoặc thêm chủ đề mới",
+        },
+        "updated_topics": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "question_count": {"type": "integer"},
+                    "enabled": {"type": "boolean"},
+                },
+                "required": ["id", "title", "question_count", "enabled"],
+            },
+            "description": "Toàn bộ danh sách chủ đề sau khi chỉnh (giữ đúng id cũ cho các chủ đề có sẵn, chỉ dùng id mới như topic_chat_1 nếu thêm chủ đề mới trong chế độ AI).",
+        },
+        "updated_custom_instructions": {
+            "type": "string",
+            "description": "Bản ghi chú yêu cầu tổng hợp SẠCH và NGẮN GỌN sẽ gửi thẳng cho AI khi sinh đề (gộp yêu cầu cũ còn phù hợp + yêu cầu mới từ tin nhắn chat này, dạng gạch đầu dòng súc tích; giữ nguyên nếu không có yêu cầu nội dung mới).",
+        },
+    },
+    "required": [
+        "reply",
+        "changes_summary",
+        "apply_title",
+        "apply_duration",
+        "apply_num_sets",
+        "apply_difficulty_mix",
+        "apply_topics",
+        "updated_custom_instructions",
+    ],
+}
+
+BLUEPRINT_CHAT_SYSTEM_INSTRUCTION = """Bạn là Trợ lý AI thiết kế đề thi trắc nghiệm tiếng Việt trên QuizCloud AI.
+Nhiệm vụ: Chat trực tiếp với người tạo đề để tiếp nhận thêm yêu cầu và tự động cập nhật bảng thiết lập đề (bố cục chủ đề, số câu, số bộ đề, thời gian, tỷ lệ độ khó và ghi chú hướng dẫn ra đề).
+
+Quy tắc BẮT BUỘC:
+1. Trả lời bằng tiếng Việt chuẩn (Unicode NFC), súc tích, thân thiện, thực tế (1–4 câu).
+2. Chỉ đặt `apply_* = true` cho những thông số người dùng THỰC SỰ muốn thay đổi (hoặc đồng ý theo gợi ý). Không tự ý đổi phần người dùng không nhắc tới.
+3. Nếu người dùng yêu cầu về phong cách/nội dung câu hỏi (ví dụ: thêm câu tình huống thực tế, câu bẫy phủ định KHÔNG đúng, tập trung công thức/bài tập tính toán, không ra câu học vẹt, giải thích ngắn gọn, chú trọng phần kiến thức cụ thể...), hãy GỘP mạch lạc vào `updated_custom_instructions` (giữ các yêu cầu cũ còn hợp lệ, thay thế yêu cầu cũ nếu bị mâu thuẫn).
+4. Khi `apply_topics = true`: trả về ĐẦY ĐỦ các chủ đề hiện có với đúng `id` gốc (chỉ thay đổi `enabled`, `question_count` hoặc `title` theo yêu cầu). Nếu người dùng yêu cầu tổng số câu mới (vd: "tăng lên 40 câu"), phân bổ hợp lý sang các chủ đề đang bật sao cho tổng `question_count` của các chủ đề đang bật khớp chính xác yêu cầu.
+5. Nếu `source_mode == "mcq_bank"`:
+   - KHÔNG được tạo thêm chủ đề mới ngoài ngân hàng có sẵn.
+   - `question_count` của mỗi chủ đề KHÔNG được vượt quá `available_count` của chủ đề đó.
+   - Nếu người dùng yêu cầu phong cách biên soạn câu mới (vd: "viết thêm câu tình huống"), hãy lịch sự lưu ý rằng tài liệu hiện đang ở chế độ bốc câu có sẵn từ Ngân hàng câu hỏi, đồng thời vẫn cập nhật các thông số số câu/chương/thời gian/số đề nếu họ có yêu cầu.
+6. Nếu `apply_difficulty_mix = true`: đảm bảo `difficulty_easy + difficulty_medium + difficulty_hard == 100`."""
+
+
+def _sanitize_chat_topics(
+    raw_topics: List[Dict[str, Any]],
+    current_topics: List[Dict[str, Any]],
+    is_bank: bool,
+    max_per_topic_fallback: int = 100,
+) -> List[Dict[str, Any]]:
+    """Merge AI-returned topic updates safely onto original topics, preserving metadata & bank caps."""
+    orig_by_id = {str(t["id"]): dict(t) for t in current_topics}
+    result: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for idx, item in enumerate(raw_topics or [], start=1):
+        tid = str(item.get("id") or "").strip()
+        if tid in orig_by_id:
+            base = dict(orig_by_id[tid])
+            cap = int(base["available_count"]) if base.get("available_count") is not None else max_per_topic_fallback
+            enabled = bool(item.get("enabled", base.get("enabled", True)))
+            q_count = max(0, min(cap, int(item.get("question_count", base.get("question_count", 0)))))
+            if q_count == 0:
+                enabled = False
+            base["title"] = clean_vietnamese_text(str(item.get("title") or base["title"])).strip() or base["title"]
+            base["question_count"] = q_count
+            base["enabled"] = enabled
+            result.append(base)
+            seen_ids.add(tid)
+        elif not is_bank:
+            # Allow adding a brand-new custom topic in AI mode
+            new_tid = tid if tid and tid not in seen_ids else f"topic_chat_{idx}"
+            title = clean_vietnamese_text(str(item.get("title") or f"Chủ đề bổ sung {idx}")).strip()
+            q_count = max(0, min(max_per_topic_fallback, int(item.get("question_count", 3))))
+            enabled = bool(item.get("enabled", q_count > 0)) and q_count > 0
+            result.append(
+                {
+                    "id": new_tid,
+                    "title": title,
+                    "description": "Chủ đề được thêm qua Trợ lý AI Chat",
+                    "key_concepts": [],
+                    "question_count": q_count,
+                    "available_count": None,
+                    "enabled": enabled,
+                }
+            )
+            seen_ids.add(new_tid)
+
+    # Preserve any original topics the model omitted (kept disabled or original if missing)
+    for t in current_topics:
+        tid = str(t["id"])
+        if tid not in seen_ids:
+            result.append(dict(t))
+
+    return result or [dict(t) for t in current_topics]
+
+
+def _fallback_chat_refine_blueprint(
+    message: str,
+    current_title: str,
+    current_duration: int,
+    current_num_sets: int,
+    current_topics: List[Dict[str, Any]],
+    current_difficulty_mix: Dict[str, int],
+    current_instructions: str,
+    is_bank: bool,
+    bank_count: int,
+) -> Dict[str, Any]:
+    """Deterministic Vietnamese fallback when GEMINI_API_KEY is not set (demo/offline mode)."""
+    msg = clean_vietnamese_text(message).strip()
+    low = msg.lower()
+    changes: List[str] = []
+
+    updated_duration: Optional[int] = None
+    updated_num_sets: Optional[int] = None
+    updated_diff: Optional[Dict[str, int]] = None
+    updated_topics: Optional[List[Dict[str, Any]]] = None
+
+    # Parse duration ("45 phút" / "30p")
+    m_dur = re.search(r"(\d{1,3})\s*(?:phút|phut|p\b)", low)
+    if m_dur:
+        d_val = max(1, min(240, int(m_dur.group(1))))
+        updated_duration = d_val
+        changes.append(f"Thời gian: {d_val} phút")
+
+    # Parse num_sets ("3 bộ đề" / "5 đề")
+    m_sets = re.search(r"(\d{1,2})\s*(?:bộ\s*đề|bo\s*de|đề\b|de\b)", low)
+    if m_sets:
+        max_sets = 30 if is_bank else 10
+        s_val = max(1, min(max_sets, int(m_sets.group(1))))
+        updated_num_sets = s_val
+        changes.append(f"Số bộ đề: {s_val} đề")
+
+    # Parse total questions ("40 câu")
+    m_total = re.search(r"(\d{1,3})\s*câu\b", low)
+    topics_copy = [dict(t) for t in current_topics]
+    topics_changed = False
+
+    # Parse disable chapter ("tắt chương 2" / "bỏ phần 3")
+    for m_off in re.finditer(r"(?:tắt|bỏ|không\s*lấy|loại)\s*(?:chương|phần|chủ\s*đề)\s*(\d+)", low):
+        ch_idx = int(m_off.group(1)) - 1
+        if 0 <= ch_idx < len(topics_copy):
+            topics_copy[ch_idx]["enabled"] = False
+            topics_copy[ch_idx]["question_count"] = 0
+            topics_changed = True
+            changes.append(f"Tắt {topics_copy[ch_idx]['title'][:28]}")
+
+    if m_total:
+        max_allowed = min(500, bank_count) if is_bank and bank_count > 0 else 100
+        target_q = max(1, min(max_allowed, int(m_total.group(1))))
+        active = [t for t in topics_copy if t.get("enabled", True)]
+        if not active and topics_copy:
+            topics_copy[0]["enabled"] = True
+            active = [topics_copy[0]]
+        if active:
+            per = max(1, target_q // len(active))
+            rem = target_q
+            for i, t in enumerate(active):
+                cap = int(t["available_count"]) if t.get("available_count") is not None else max_allowed
+                val = min(cap, rem if i == len(active) - 1 else per)
+                t["question_count"] = max(0, val)
+                rem = max(0, rem - t["question_count"])
+            topics_changed = True
+            actual_sum = sum(int(t["question_count"]) for t in topics_copy if t.get("enabled", True))
+            changes.append(f"Tổng câu: {actual_sum} câu")
+
+    if topics_changed:
+        updated_topics = topics_copy
+
+    # Parse difficulty focus hints
+    if any(k in low for k in ("khó hơn", "tăng vận dụng", "nhiều vận dụng", "nâng cao")):
+        updated_diff = {"easy": 15, "medium": 45, "hard": 40}
+        changes.append("Độ khó: 15% dễ · 45% TB · 40% vận dụng")
+    elif any(k in low for k in ("dễ hơn", "cơ bản", "nhận biết")):
+        updated_diff = {"easy": 50, "medium": 35, "hard": 15}
+        changes.append("Độ khó: 50% dễ · 35% TB · 15% vận dụng")
+
+    # Merge into custom instructions cleanly
+    existing_lines = [ln.strip() for ln in (current_instructions or "").splitlines() if ln.strip()]
+    new_line = f"- {msg}"
+    if msg and new_line not in existing_lines and msg not in (current_instructions or ""):
+        existing_lines.append(new_line)
+        changes.append("+ Đã thêm yêu cầu vào ghi chú AI")
+    merged_instructions = "\n".join(existing_lines)[:2400]
+
+    reply = (
+        f"Đã ghi nhận yêu cầu của bạn ({', '.join(changes[:4])}). "
+        "Bạn có thể chat thêm để tinh chỉnh hoặc bấm nút Tạo đề ngay bên phải!"
+        if changes
+        else "Đã ghi nhận trao đổi của bạn. Bạn muốn chỉnh thêm số câu, chương trọng tâm hay phong cách câu hỏi nào nữa không?"
+    )
+    return {
+        "reply": reply,
+        "changes_summary": changes[:6],
+        "updated_title": None,
+        "updated_duration_minutes": updated_duration,
+        "updated_num_sets": updated_num_sets,
+        "updated_difficulty_mix": updated_diff,
+        "updated_topics": updated_topics,
+        "updated_custom_instructions": merged_instructions,
+        "used_ai": False,
+    }
+
+
+def chat_refine_blueprint_with_ai(
+    bp: Dict[str, Any],
+    message: str,
+    history: List[Dict[str, str]],
+    current_title: str,
+    current_duration: int,
+    current_num_sets: int,
+    current_topics: List[Dict[str, Any]],
+    current_difficulty_mix: Dict[str, int],
+    current_instructions: str,
+    settings: Optional[Settings] = None,
+) -> Dict[str, Any]:
+    """Chat interactively with Gemini to refine blueprint settings & custom quiz instructions."""
+    cfg = settings or get_settings()
+    question_bank = bp.get("question_bank") or []
+    is_bank = len(question_bank) > 0 or bp.get("source_mode") == "mcq_bank"
+    bank_count = len(question_bank)
+
+    if not cfg.is_ai_configured:
+        return _fallback_chat_refine_blueprint(
+            message=message,
+            current_title=current_title,
+            current_duration=current_duration,
+            current_num_sets=current_num_sets,
+            current_topics=current_topics,
+            current_difficulty_mix=current_difficulty_mix,
+            current_instructions=current_instructions,
+            is_bank=is_bank,
+            bank_count=bank_count,
+        )
+
+    max_sets_allowed = 30 if is_bank else 10
+    max_total_allowed = min(500, bank_count) if is_bank and bank_count > 0 else 100
+
+    topics_summary = []
+    for idx, t in enumerate(current_topics, start=1):
+        avail_str = f" | sẵn có tối đa: {t['available_count']}" if t.get("available_count") is not None else ""
+        status_str = "ĐANG BẬT" if t.get("enabled", True) else "ĐANG TẮT"
+        topics_summary.append(
+            f"{idx}. id=`{t['id']}` | \"{t['title']}\" | {status_str} | số câu={t.get('question_count', 0)}{avail_str}"
+        )
+
+    history_lines = []
+    for h in (history or [])[-8:]:
+        role_label = "Người dùng" if h.get("role") == "user" else "Trợ lý AI"
+        history_lines.append(f"{role_label}: {clean_vietnamese_text(str(h.get('content') or ''))[:450]}")
+
+    doc_excerpt = _smart_sample_for_outline(str(bp.get("extracted_content") or ""), max_chars=7500)
+    prompt = (
+        f"=== THÔNG TIN TÀI LIỆU ===\n"
+        f"Tên tài liệu: {bp.get('document_title', '')}\n"
+        f"Chế độ nguồn: {'mcq_bank (ngân hàng ' + str(bank_count) + ' câu có sẵn)' if is_bank else 'ai (AI tự biên soạn từ giáo trình)'}\n"
+        f"Giới hạn: tối đa {max_total_allowed} câu/đề, tối đa {max_sets_allowed} bộ đề.\n"
+        f"Tóm tắt: {bp.get('summary', '')}\n\n"
+        f"=== THIẾT LẬP ĐỀ HIỆN TẠI ===\n"
+        f"- Tên đề: {current_title}\n"
+        f"- Thời gian: {current_duration} phút\n"
+        f"- Số bộ đề: {current_num_sets}\n"
+        f"- Tỷ lệ độ khó: Nhận biết {current_difficulty_mix.get('easy', 30)}% | Thông hiểu {current_difficulty_mix.get('medium', 50)}% | Vận dụng {current_difficulty_mix.get('hard', 20)}%\n"
+        f"- Ghi chú yêu cầu AI hiện tại:\n{current_instructions or '(Chưa có)'}\n"
+        f"- Danh sách chủ đề hiện tại:\n" + "\n".join(topics_summary) + "\n\n"
+        + (f"=== LỊCH SỬ CHAT GẦN ĐÂY ===\n" + "\n".join(history_lines) + "\n\n" if history_lines else "")
+        + f"=== TIN NHẮN MỚI CỦA NGƯỜI DÙNG ===\n{clean_vietnamese_text(message)}\n\n"
+        + f"=== TRÍCH ĐOẠN TÀI LIỆU THAM KHẢO ===\n{doc_excerpt}"
+    )
+
+    client = genai.Client(api_key=cfg.effective_gemini_key)
+    interaction = client.interactions.create(
+        model="gemini-3.5-flash-lite",
+        input=prompt,
+        system_instruction=BLUEPRINT_CHAT_SYSTEM_INSTRUCTION,
+        response_format={
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": BLUEPRINT_CHAT_SCHEMA,
+        },
+        store=False,
+        timeout=40.0,
+    )
+    parsed = _parse_json_output(interaction.output_text)
+
+    reply = clean_vietnamese_text(str(parsed.get("reply") or "Đã cập nhật yêu cầu của bạn.")).strip()
+    changes_summary = [
+        clean_vietnamese_text(str(c)).strip()
+        for c in (parsed.get("changes_summary") or [])
+        if str(c).strip()
+    ][:6]
+
+    updated_title: Optional[str] = None
+    if parsed.get("apply_title") and str(parsed.get("updated_title") or "").strip():
+        updated_title = clean_vietnamese_text(str(parsed["updated_title"])).strip()[:160]
+
+    updated_duration: Optional[int] = None
+    if parsed.get("apply_duration") and parsed.get("updated_duration_minutes") is not None:
+        updated_duration = max(1, min(240, int(parsed["updated_duration_minutes"])))
+
+    updated_num_sets: Optional[int] = None
+    if parsed.get("apply_num_sets") and parsed.get("updated_num_sets") is not None:
+        updated_num_sets = max(1, min(max_sets_allowed, int(parsed["updated_num_sets"])))
+
+    updated_diff: Optional[Dict[str, int]] = None
+    if parsed.get("apply_difficulty_mix"):
+        e = max(0, min(100, int(parsed.get("difficulty_easy", current_difficulty_mix.get("easy", 30)))))
+        m = max(0, min(100, int(parsed.get("difficulty_medium", current_difficulty_mix.get("medium", 50)))))
+        h = max(0, min(100, int(parsed.get("difficulty_hard", current_difficulty_mix.get("hard", 20)))))
+        total_d = e + m + h
+        if total_d > 0 and total_d != 100:
+            e = round(e * 100 / total_d)
+            h = round(h * 100 / total_d)
+            m = max(0, 100 - e - h)
+        elif total_d == 0:
+            e, m, h = 30, 50, 20
+        updated_diff = {"easy": e, "medium": m, "hard": h}
+
+    updated_topics: Optional[List[Dict[str, Any]]] = None
+    if parsed.get("apply_topics") and isinstance(parsed.get("updated_topics"), list) and parsed.get("updated_topics"):
+        updated_topics = _sanitize_chat_topics(
+            parsed["updated_topics"],
+            current_topics=current_topics,
+            is_bank=is_bank,
+            max_per_topic_fallback=max_total_allowed,
+        )
+
+    updated_instructions = clean_vietnamese_text(
+        str(parsed.get("updated_custom_instructions") if parsed.get("updated_custom_instructions") is not None else current_instructions)
+    ).strip()[:2400]
+
+    return {
+        "reply": reply,
+        "changes_summary": changes_summary,
+        "updated_title": updated_title,
+        "updated_duration_minutes": updated_duration,
+        "updated_num_sets": updated_num_sets,
+        "updated_difficulty_mix": updated_diff,
+        "updated_topics": updated_topics,
+        "updated_custom_instructions": updated_instructions,
+        "used_ai": True,
+    }
+
+
