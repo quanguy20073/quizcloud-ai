@@ -843,7 +843,7 @@ function render() {
           <div class="topbar-left">
             <button type="button" class="sidebar-brand" style="background:none;border:0;padding:0;cursor:pointer;" data-action="go-free-access">
               <span class="sidebar-brand-mark">${icon("sparkles", 18)}</span>
-              <span>QuizCloud AI</span>
+              <span>QuizCloud<span class="hide-xs"> AI</span></span>
             </button>
             <span class="badge badge-info hide-xs">${icon("bookOpen", 13)} Chế độ Làm bài</span>
             ${
@@ -2737,7 +2737,7 @@ function renderExamQuestionCardInner() {
               ${isPractice && hasAnsweredCurrent ? 'data-locked="1"' : ""}
             >
               <span class="option-letter">${LETTERS[displayIdx] || displayIdx + 1}</span>
-              <span style="flex:1;">${renderRichText(currentQ.options[origIdx])}</span>
+              <span style="flex:1;min-width:0;">${renderRichText(currentQ.options[origIdx])}</span>
               ${statusBadge}
             </button>
           `;
